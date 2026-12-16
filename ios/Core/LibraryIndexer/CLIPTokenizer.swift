@@ -11,8 +11,12 @@ struct CLIPTokenizer: Sendable {
     }
 
     private static let mergeCount = 49_406 - 512
+    /// Bundled from ios/Resources: the header plus the first `mergeCount`
+    /// merges of OpenAI's file, which are the only lines CLIP uses, so text
+    /// search works offline. Resolution: app bundle → Application Support
+    /// cache → download below.
     private static let filename = "bpe_simple_vocab_16e6.txt"
-    // Apple's uncompressed copy of OpenAI's BPE merges.
+    // Fallback only: Apple's uncompressed copy of OpenAI's BPE merges.
     private static let downloadURL = URL(string:
         "https://raw.githubusercontent.com/apple/ml-mobileclip/main/ios_app/MobileCLIPExplore/Resources/clip-merges.txt"
     )

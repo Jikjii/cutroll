@@ -129,12 +129,19 @@ actor MobileCLIPEncoder {
         }
     }
 
+    /// Resolution order on device:
+    /// 1. `<name>.mlmodelc` in the app bundle: compiled at build time from
+    ///    `../models/<name>.mlpackage` by project.yml's optional build script
+    ///    (local builds; CI checkouts have no /models and skip it).
+    /// 2. A copy compiled earlier into `directory` (Application Support).
+    /// 3. `<name>.mlpackage` in `directory` or the bundle, compiled on device.
+    /// 4. Download the pinned package from Hugging Face, then compile it.
     private static func resolve(_ name: String, in directory: URL) async throws -> URL {
+        if let bundled = Bundle.main.url(forResource: name, withExtension: "mlmodelc") { return bundled }
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         let compiled = directory.appendingPathComponent(name + ".mlmodelc")
         if files.fileExists(atPath: compiled.path) { return compiled }
-        if let bundled = Bundle.main.url(forResource: name, withExtension: "mlmodelc") { return bundled }
 
         let local = directory.appendingPathComponent(name + ".mlpackage")
         let staging = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -149,6 +156,8 @@ actor MobileCLIPEncoder {
             try await downloadPackage(name, to: package)
         }
         let result = try await MLModel.compileModel(at: package)
+        // A concurrent prepare() may have finished first; keep the newest copy.
+        if files.fileExists(atPath: compiled.path) { try? files.removeItem(at: compiled) }
         try files.moveItem(at: result, to: compiled)
         return compiled
     }
