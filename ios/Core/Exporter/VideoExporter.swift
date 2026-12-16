@@ -2,7 +2,6 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import Photos
-import QuartzCore
 
 public enum VideoExporterError: Error, LocalizedError, Sendable {
     case emptyPlan
@@ -27,6 +26,11 @@ public enum VideoExporterError: Error, LocalizedError, Sendable {
 /// * 15 ms linear audio crossfades at every splice (A/B audio tracks + volume ramps);
 /// * B-roll from Photos, center-cropped to 9:16, muted, over each slot's clause window;
 /// * word-synced burned-in captions in the plan's `CaptionPreset`.
+///
+/// Frames are composed by `ExportVideoCompositor` (Core Image on Metal devices,
+/// Core Graphics on the CPU elsewhere) with captions drawn by `CaptionRenderer`.
+/// `AVVideoCompositionCoreAnimationTool` is deliberately not used: it needs a
+/// GPU-backed Core Animation renderer and crashes headless simulators.
 public struct VideoExporter: Sendable {
     public static let renderSize = CGSize(width: 1080, height: 1920)
     public static let spliceFadeMs = 15
@@ -182,50 +186,36 @@ public struct VideoExporter: Sendable {
             )
         }
 
-        // MARK: Video composition instructions
-        let placedWindows = windows.filter { brollTransforms[$0.compStartMs] != nil }
-        let spans = Self.instructionSpans(totalMs: totalMs, brollWindows: placedWindows)
-        let compositionEnd = CMTimeMaximum(composition.duration, Self.time(totalMs))
-        var instructions: [AVMutableVideoCompositionInstruction] = []
-        for (index, span) in spans.enumerated() {
-            let instruction = AVMutableVideoCompositionInstruction()
-            let start = Self.time(span.startMs)
-            let end = index == spans.count - 1 ? compositionEnd : Self.time(span.endMs)
-            instruction.timeRange = CMTimeRange(start: start, end: end)
-            instruction.backgroundColor = CGColor(gray: 0, alpha: 1)
-
-            var layers: [AVMutableVideoCompositionLayerInstruction] = []
-            if span.isBRoll, let brollTrack, let transform = brollTransforms[span.startMs] {
-                let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: brollTrack)
-                layer.setTransform(transform, at: start)
-                layers.append(layer)
-            }
-            let base = AVMutableVideoCompositionLayerInstruction(assetTrack: baseTrack)
-            base.setTransform(baseTransform, at: start)
-            layers.append(base)
-            instruction.layerInstructions = layers
-            instructions.append(instruction)
-        }
-
-        let videoComposition = AVMutableVideoComposition()
-        videoComposition.renderSize = renderSize
-        videoComposition.frameDuration = CMTime(value: 1, timescale: frameRate)
-        videoComposition.instructions = instructions
-
         // MARK: Captions
         let captionWords = ExportTimeline.captionWords(segments: segments, transcript: words)
         let pages = ExportTimeline.pages(words: captionWords, preset: plan.captionPreset, totalMs: totalMs)
-        let frame = CGRect(origin: .zero, size: renderSize)
-        let parentLayer = CALayer()
-        parentLayer.frame = frame
-        let videoLayer = CALayer()
-        videoLayer.frame = frame
-        parentLayer.addSublayer(videoLayer)
-        parentLayer.addSublayer(CaptionLayerBuilder.makeOverlay(pages: pages, preset: plan.captionPreset, renderSize: renderSize))
-        videoComposition.animationTool = AVVideoCompositionCoreAnimationTool(
-            postProcessingAsVideoLayer: videoLayer,
-            in: parentLayer
-        )
+        let captions = CaptionRenderer(pages: pages, preset: plan.captionPreset, renderSize: renderSize)
+
+        // MARK: Video composition (custom compositor: layers + burned-in captions)
+        let placedWindows = windows.filter { brollTransforms[$0.compStartMs] != nil }
+        let spans = Self.instructionSpans(totalMs: totalMs, brollWindows: placedWindows)
+        let compositionEnd = CMTimeMaximum(composition.duration, Self.time(totalMs))
+        var instructions: [ExportCompositionInstruction] = []
+        for (index, span) in spans.enumerated() {
+            let start = Self.time(span.startMs)
+            let end = index == spans.count - 1 ? compositionEnd : Self.time(span.endMs)
+            // Bottom-most first: the talking head (or black filler), then B-roll over it.
+            var layers = [ExportLayer(trackID: baseTrack.trackID, transform: baseTransform)]
+            if span.isBRoll, let brollTrack, let transform = brollTransforms[span.startMs] {
+                layers.append(ExportLayer(trackID: brollTrack.trackID, transform: transform))
+            }
+            instructions.append(ExportCompositionInstruction(
+                timeRange: CMTimeRange(start: start, end: end),
+                layers: layers,
+                captions: captions
+            ))
+        }
+
+        let videoComposition = AVMutableVideoComposition()
+        videoComposition.customVideoCompositorClass = ExportVideoCompositor.self
+        videoComposition.renderSize = renderSize
+        videoComposition.frameDuration = CMTime(value: 1, timescale: frameRate)
+        videoComposition.instructions = instructions
 
         // MARK: Export (hardware H.264 via the HighestQuality preset)
         guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {

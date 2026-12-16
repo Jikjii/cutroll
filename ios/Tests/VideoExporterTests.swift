@@ -397,6 +397,227 @@ final class VideoExporterTests: XCTestCase {
             // expected
         }
     }
+
+    // MARK: - Frame composition (CPU path used on the simulator)
+
+    private struct RGB { let r: UInt8; let g: UInt8; let b: UInt8 }
+
+    private func makeBGRABuffer(width: Int, height: Int, draw: (CGContext) -> Void = { _ in }) throws -> CVPixelBuffer {
+        var created: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &created)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let buffer = try XCTUnwrap(created)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let context = try XCTUnwrap(CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer),
+            width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: ExportFrameComposer.bgraBitmapInfo
+        ))
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        draw(context)
+        return buffer
+    }
+
+    /// Reads a pixel with a top-left origin (row 0 = top of the video frame).
+    private func pixel(_ buffer: CVPixelBuffer, x: Int, y: Int) -> RGB {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return RGB(r: 0, g: 0, b: 0) }
+        let offset = y * CVPixelBufferGetBytesPerRow(buffer) + x * 4
+        return RGB(
+            r: base.load(fromByteOffset: offset + 2, as: UInt8.self),
+            g: base.load(fromByteOffset: offset + 1, as: UInt8.self),
+            b: base.load(fromByteOffset: offset, as: UInt8.self)
+        )
+    }
+
+    private func countPixels(_ buffer: CVPixelBuffer, rows: Range<Int>, where match: (RGB) -> Bool) -> Int {
+        var count = 0
+        for y in rows {
+            for x in stride(from: 0, to: CVPixelBufferGetWidth(buffer), by: 2) where match(pixel(buffer, x: x, y: y)) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private func isRed(_ p: RGB) -> Bool { p.r > 200 && p.g < 60 && p.b < 60 }
+    private func isGreen(_ p: RGB) -> Bool { p.g > 200 && p.r < 60 && p.b < 60 }
+    private func isBlue(_ p: RGB) -> Bool { p.b > 200 && p.r < 60 && p.g < 60 }
+    private func isWhite(_ p: RGB) -> Bool { p.r > 200 && p.g > 200 && p.b > 200 }
+    private func isYellow(_ p: RGB) -> Bool { p.r > 200 && p.g > 150 && p.b < 90 }
+
+    /// 192×108 source whose quadrants (as seen on screen) are
+    /// red | green over blue | white.
+    private func quadrantSource() throws -> CVPixelBuffer {
+        try makeBGRABuffer(width: 192, height: 108) { context in
+            // Core Graphics is bottom-left origin: y ≥ 54 is the top half.
+            context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            context.fill(CGRect(x: 0, y: 54, width: 96, height: 54))
+            context.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+            context.fill(CGRect(x: 96, y: 54, width: 96, height: 54))
+            context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 96, height: 54))
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 96, y: 0, width: 96, height: 54))
+        }
+    }
+
+    func testFrameComposerCenterCropsLandscapeSourceUpright() throws {
+        let source = try quadrantSource()
+        let renderSize = CGSize(width: 108, height: 192)
+        let output = try makeBGRABuffer(width: 108, height: 192)
+        let transform = ExportTimeline.aspectFillTransform(
+            naturalSize: CGSize(width: 192, height: 108), preferredTransform: .identity, renderSize: renderSize
+        )
+        try ExportFrameComposer.compose(
+            sources: [ExportFrameComposer.Source(buffer: source, transform: transform)],
+            captions: nil, timeMs: 0, into: output, backend: .coreGraphics
+        )
+        // Not flipped or mirrored: each output quadrant shows the same source quadrant.
+        XCTAssertTrue(isRed(pixel(output, x: 20, y: 20)), "top-left")
+        XCTAssertTrue(isGreen(pixel(output, x: 88, y: 20)), "top-right")
+        XCTAssertTrue(isBlue(pixel(output, x: 20, y: 172)), "bottom-left")
+        XCTAssertTrue(isWhite(pixel(output, x: 88, y: 172)), "bottom-right")
+    }
+
+    func testFrameComposerAppliesPortraitRecordingRotation() throws {
+        // iPhone portrait recordings: landscape buffers + a 90° clockwise preferredTransform.
+        let source = try quadrantSource()
+        let renderSize = CGSize(width: 108, height: 192)
+        let output = try makeBGRABuffer(width: 108, height: 192)
+        let rotate90 = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 108, ty: 0)
+        let transform = ExportTimeline.aspectFillTransform(
+            naturalSize: CGSize(width: 192, height: 108), preferredTransform: rotate90, renderSize: renderSize
+        )
+        try ExportFrameComposer.compose(
+            sources: [ExportFrameComposer.Source(buffer: source, transform: transform)],
+            captions: nil, timeMs: 0, into: output, backend: .coreGraphics
+        )
+        // Rotated clockwise: source top-left lands top-right, top-right lands bottom-right.
+        XCTAssertTrue(isRed(pixel(output, x: 88, y: 20)), "source top-left → top-right")
+        XCTAssertTrue(isGreen(pixel(output, x: 88, y: 172)), "source top-right → bottom-right")
+        XCTAssertTrue(isBlue(pixel(output, x: 20, y: 20)), "source bottom-left → top-left")
+        XCTAssertTrue(isWhite(pixel(output, x: 20, y: 172)), "source bottom-right → bottom-left")
+    }
+
+    func testFrameComposerStacksLayersBottomFirstOverBlack() throws {
+        let base = try makeBGRABuffer(width: 108, height: 192) { context in
+            context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 108, height: 192))
+        }
+        let overlay = try makeBGRABuffer(width: 54, height: 96) { context in
+            context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 54, height: 96))
+        }
+        let output = try makeBGRABuffer(width: 108, height: 192) { context in
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)) // stale contents must be cleared
+            context.fill(CGRect(x: 0, y: 0, width: 108, height: 192))
+        }
+        try ExportFrameComposer.compose(
+            sources: [
+                ExportFrameComposer.Source(buffer: base, transform: .identity),
+                ExportFrameComposer.Source(buffer: overlay, transform: .identity), // top-left quarter
+            ],
+            captions: nil, timeMs: 0, into: output, backend: .coreGraphics
+        )
+        XCTAssertTrue(isRed(pixel(output, x: 20, y: 20)), "upper layer wins where it is drawn")
+        XCTAssertTrue(isBlue(pixel(output, x: 90, y: 150)), "base layer shows elsewhere")
+
+        let empty = try makeBGRABuffer(width: 108, height: 192) { context in
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 108, height: 192))
+        }
+        try ExportFrameComposer.compose(sources: [], captions: nil, timeMs: 0, into: empty, backend: .coreGraphics)
+        let corner = pixel(empty, x: 5, y: 5)
+        XCTAssertEqual(corner.r, 0); XCTAssertEqual(corner.g, 0); XCTAssertEqual(corner.b, 0)
+    }
+
+    func testPlacementTransformIsIdentityForUntransformedFullFrameSources() {
+        let placement = ExportFrameComposer.placementTransform(.identity, sourceHeight: 1920, renderHeight: 1920)
+        XCTAssertTrue(placement.isIdentity, "\(placement)")
+    }
+
+    // MARK: - Caption rendering (Core Text, no Core Animation)
+
+    func testCaptionRendererDrawsBlockOnlyInsideItsPageWindow() throws {
+        let page = CaptionPage(
+            words: [TimedCaptionWord(text: "HELLO", startMs: 0, endMs: 800)],
+            startMs: 0, endMs: 1000
+        )
+        let renderer = CaptionRenderer(pages: [page], preset: .cleanBold, renderSize: render)
+        XCTAssertFalse(renderer.isEmpty)
+        // cleanBold centers captions at 62% from the top.
+        let band = Int(render.height * 0.62) - 80 ..< Int(render.height * 0.62) + 80
+
+        let visible = try makeBGRABuffer(width: Int(render.width), height: Int(render.height))
+        try ExportFrameComposer.compose(sources: [], captions: renderer, timeMs: 500, into: visible, backend: .coreGraphics)
+        XCTAssertGreaterThan(countPixels(visible, rows: band, where: isWhite), 50, "caption text should be drawn")
+        XCTAssertEqual(countPixels(visible, rows: 0 ..< 200, where: isWhite), 0, "nothing near the top")
+
+        let hidden = try makeBGRABuffer(width: Int(render.width), height: Int(render.height))
+        try ExportFrameComposer.compose(sources: [], captions: renderer, timeMs: 1000, into: hidden, backend: .coreGraphics)
+        XCTAssertEqual(countPixels(hidden, rows: band, where: isWhite), 0, "page window is [start, end)")
+    }
+
+    func testCaptionRendererHighlightsOnlyTheSpokenWord() throws {
+        let page = CaptionPage(
+            words: [
+                TimedCaptionWord(text: "ONE", startMs: 0, endMs: 300),
+                TimedCaptionWord(text: "TWO", startMs: 400, endMs: 700),
+            ],
+            startMs: 0, endMs: 900
+        )
+        let renderer = CaptionRenderer(pages: [page], preset: .highlightPop, renderSize: render)
+        let band = Int(render.height * 0.64) - 90 ..< Int(render.height * 0.64) + 90
+
+        let speaking = try makeBGRABuffer(width: Int(render.width), height: Int(render.height))
+        try ExportFrameComposer.compose(sources: [], captions: renderer, timeMs: 550, into: speaking, backend: .coreGraphics)
+        XCTAssertGreaterThan(countPixels(speaking, rows: band, where: isYellow), 50, "active word is highlighted")
+        XCTAssertGreaterThan(countPixels(speaking, rows: band, where: isWhite), 50, "other words stay white")
+
+        let pause = try makeBGRABuffer(width: Int(render.width), height: Int(render.height))
+        try ExportFrameComposer.compose(sources: [], captions: renderer, timeMs: 350, into: pause, backend: .coreGraphics)
+        XCTAssertEqual(countPixels(pause, rows: band, where: isYellow), 0, "no highlight between words")
+        XCTAssertGreaterThan(countPixels(pause, rows: band, where: isWhite), 50)
+    }
+
+    func testMinimalSubDrawsItsBackgroundBox() throws {
+        let page = CaptionPage(words: [TimedCaptionWord(text: "subtitle", startMs: 0, endMs: 500)], startMs: 0, endMs: 600)
+        let renderer = CaptionRenderer(pages: [page], preset: .minimalSub, renderSize: render)
+        let output = try makeBGRABuffer(width: Int(render.width), height: Int(render.height)) { context in
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 1080, height: 1920))
+        }
+        let white = try makeBGRABuffer(width: Int(render.width), height: Int(render.height)) { context in
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 1080, height: 1920))
+        }
+        try ExportFrameComposer.compose(
+            sources: [ExportFrameComposer.Source(buffer: white, transform: .identity)],
+            captions: renderer, timeMs: 100, into: output, backend: .coreGraphics
+        )
+        // Sample inside the translucent black box, in its left padding (clear of the text).
+        let layout = CaptionLayerBuilder.blockLayout(
+            for: page, style: CaptionLayerBuilder.style(for: .minimalSub), renderSize: render
+        )
+        let box = pixel(output, x: Int(layout.boxFrame.minX) + 8, y: Int(render.height - layout.boxFrame.midY))
+        XCTAssertLessThan(box.r, 200, "background box darkens the frame behind the subtitle")
+        XCTAssertGreaterThan(box.r, 60, "box is translucent, not opaque")
+        XCTAssertTrue(isWhite(pixel(output, x: 540, y: 200)), "frame untouched away from the caption")
+    }
+
+    func testPopScaleRisesThenSettles() {
+        XCTAssertEqual(CaptionRenderer.popScale(elapsedMs: 0, durationMs: 200), 1, accuracy: 1e-6)
+        XCTAssertEqual(CaptionRenderer.popScale(elapsedMs: 80, durationMs: 200), 1.18, accuracy: 1e-6)
+        XCTAssertGreaterThan(CaptionRenderer.popScale(elapsedMs: 150, durationMs: 200), 1)
+        XCTAssertEqual(CaptionRenderer.popScale(elapsedMs: 200, durationMs: 200), 1, accuracy: 1e-6)
+        XCTAssertEqual(CaptionRenderer.popScale(elapsedMs: 10, durationMs: 0), 1)
+    }
 }
 
 private final class ProgressRecorder: @unchecked Sendable {
