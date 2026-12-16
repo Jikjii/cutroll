@@ -28,9 +28,7 @@ struct ReviewExportView: View {
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.black)
             } footer: {
-                if pipeline.isPreview {
-                    Text("Source preview • Rendering and saving require the media pipeline.")
-                } else if !rendering && renderedURL == nil && !draft.plan.keptClauses.isEmpty {
+                if !rendering && renderedURL == nil && !draft.plan.keptClauses.isEmpty {
                     Button("Retry preview") { retry += 1 }
                 }
             }
@@ -99,10 +97,6 @@ struct ReviewExportView: View {
 
     private func preview() async {
         clearPreview()
-        if pipeline.isPreview {
-            player.replaceCurrentItem(with: AVPlayerItem(url: draft.source))
-            return
-        }
         let revision = draft.revision
         let plan = draft.plan
         guard !plan.keptClauses.isEmpty else { rendering = false; return }
