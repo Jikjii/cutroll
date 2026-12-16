@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: cutroll-edl-api
+    runtime: python
+    rootDir: api
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: EDL_MODEL
+        value: gemini-2.5-flash
