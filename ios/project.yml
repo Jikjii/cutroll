@@ -20,6 +20,9 @@ targets:
         product: RevenueCat
       - package: RevenueCat
         product: RevenueCatUI
+    scheme:
+      testTargets:
+        - CutRollTests
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cutroll.app
