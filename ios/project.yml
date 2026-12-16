@@ -1,0 +1,50 @@
+name: CutRoll
+options:
+  bundleIdPrefix: com.cutroll
+  deploymentTarget:
+    iOS: "18.0"
+packages:
+  RevenueCat:
+    url: https://github.com/RevenueCat/purchases-ios-spm.git
+    from: "5.0.0"
+targets:
+  CutRoll:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Core
+      - path: UI
+    dependencies:
+      - package: RevenueCat
+        product: RevenueCat
+      - package: RevenueCat
+        product: RevenueCatUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cutroll.app
+        SWIFT_VERSION: "5.10"
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: CutRoll
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSMicrophoneUsageDescription: "Record voice notes and talking-head clips to cut automatically."
+        NSSpeechRecognitionUsageDescription: "Transcribe speech locally on-device to remove retakes and dead air."
+        NSPhotoLibraryUsageDescription: "Index your camera roll locally on-device to match B-roll to your voice."
+        NSPhotoLibraryAddUsageDescription: "Save finished videos directly to your Camera Roll."
+        NSCameraUsageDescription: "Record talking-head videos directly inside CutRoll."
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.cutroll.app.index
+          - com.cutroll.app.export
+  CutRollTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: CutRoll
