@@ -192,9 +192,8 @@ final class CameraRollIndexer {
             if requireCameraMetadata {
                 do {
                     let metadata = try await source.load(.commonMetadata)
-                    let makes = AVMetadataItem.metadata(from: metadata, filteredByIdentifier: .commonIdentifierMake)
                     var hasMake = false
-                    for item in makes {
+                    for item in metadata where item.identifier == .commonIdentifierMake {
                         if let make = try await item.load(.stringValue),
                            !make.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             hasMake = true
