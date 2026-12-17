@@ -122,7 +122,10 @@ actor MobileCLIPEncoder {
             let encoder = try model(url: resources.text, type: .multiArray)
             guard let constraint = encoder.input.multiArrayConstraint else { throw ModelError.incompatible }
             let input = try MLMultiArray(shape: constraint.shape, dataType: constraint.dataType)
-            for (index, token) in resources.tokenizer.encode(text).enumerated() {
+            let tokens = resources.tokenizer.encode(text)
+            let nonZero = tokens.filter { $0 != 0 }
+            print("[CLIP-TEXT] query=\(text.debugDescription) tokens(\(nonZero.count))=\(nonZero.prefix(12))")
+            for (index, token) in tokens.enumerated() {
                 input[index] = NSNumber(value: token)
             }
             return try encoder.embedding(MLFeatureValue(multiArray: input))

@@ -7,6 +7,8 @@ public struct IndexedClipMeta: Codable, Sendable {
     public let createdAt: TimeInterval
     public let aspectRatio: Float
     public let keyframeTimeMs: Int
+    // Older entries and album-only imports have not passed the camera filter.
+    var cameraVerified: Bool?
 }
 
 public struct ClipSearchHit: Sendable {
@@ -21,7 +23,8 @@ public actor VectorIndex {
 
     private var metadata: [IndexedClipMeta] = []
     private var vectors: [Float] = []
-    private var knownIds: Set<String> = []
+    private var positions: [String: Int] = [:]
+    private var scanIds: Set<String>?
 
     public init(directory: URL, dimension: Int = 512) {
         self.dimension = dimension
@@ -32,7 +35,29 @@ public actor VectorIndex {
     public var count: Int { metadata.count }
 
     public func contains(_ localIdentifier: String) -> Bool {
-        knownIds.contains(localIdentifier)
+        positions[localIdentifier] != nil
+    }
+
+    func beginScan() throws {
+        scanIds = []
+        try load()
+    }
+
+    enum CacheStatus: Sendable {
+        case missing, needsCameraCheck, admitted
+    }
+
+    func checkCache(_ id: String, requireCameraMetadata: Bool) -> CacheStatus {
+        guard let position = positions[id] else { return .missing }
+        if requireCameraMetadata && metadata[position].cameraVerified != true { return .needsCameraCheck }
+        scanIds?.insert(id)
+        return .admitted
+    }
+
+    func admitVerifiedClip(_ id: String) {
+        guard let position = positions[id] else { return }
+        metadata[position].cameraVerified = true
+        scanIds?.insert(id)
     }
 
     public func load() throws {
@@ -47,7 +72,7 @@ public actor VectorIndex {
         guard floatCount == decodedMeta.count * dimension else {
             metadata = []
             vectors = []
-            knownIds = []
+            positions = [:]
             return
         }
 
@@ -56,7 +81,8 @@ public actor VectorIndex {
 
         self.metadata = decodedMeta
         self.vectors = loadedVecs
-        self.knownIds = Set(decodedMeta.map(\.localIdentifier))
+        positions = [:]
+        for (i, item) in decodedMeta.enumerated() { positions[item.localIdentifier] = i }
     }
 
     public func save() throws {
@@ -73,11 +99,12 @@ public actor VectorIndex {
         }
 
     public func append(meta: IndexedClipMeta, embedding: [Float]) {
-        guard embedding.count == dimension, !knownIds.contains(meta.localIdentifier) else { return }
+        guard embedding.count == dimension, positions[meta.localIdentifier] == nil else { return }
         let normalized = Self.l2Normalize(embedding)
+        positions[meta.localIdentifier] = metadata.count
         metadata.append(meta)
         vectors.append(contentsOf: normalized)
-        knownIds.insert(meta.localIdentifier)
+        scanIds?.insert(meta.localIdentifier)
     }
 
     public func search(
@@ -105,6 +132,7 @@ public actor VectorIndex {
         hits.reserveCapacity(n)
         for i in 0..<n {
             let item = metadata[i]
+            if scanIds?.contains(item.localIdentifier) == false { continue }
             if item.durationMs < minDurationMs || excluding.contains(item.localIdentifier) {
                 continue
             }
