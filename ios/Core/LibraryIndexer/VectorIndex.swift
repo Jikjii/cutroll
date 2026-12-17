@@ -60,12 +60,17 @@ public actor VectorIndex {
     }
 
     public func save() throws {
-        let metaData = try JSONEncoder().encode(metadata)
-        try metaData.write(to: metaURL, options: .atomic)
+            try FileManager.default.createDirectory(
+                at: metaURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
 
-        let rawVecs = vectors.withUnsafeBufferPointer { Data(buffer: $0) }
-        try rawVecs.write(to: vecURL, options: .atomic)
-    }
+            let metaData = try JSONEncoder().encode(metadata)
+            try metaData.write(to: metaURL, options: .atomic)
+
+            let rawVecs = vectors.withUnsafeBufferPointer { Data(buffer: $0) }
+            try rawVecs.write(to: vecURL, options: .atomic)
+        }
 
     public func append(meta: IndexedClipMeta, embedding: [Float]) {
         guard embedding.count == dimension, !knownIds.contains(meta.localIdentifier) else { return }

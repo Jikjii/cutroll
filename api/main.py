@@ -7,7 +7,7 @@ from google.genai import types
 
 app = FastAPI(title="CutRoll EDL Engine")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-MODEL_NAME = os.getenv("EDL_MODEL", "gemini-2.5-flash")
+MODEL_NAME = os.getenv("EDL_MODEL", "gemini-3.5-flash-lite")
 
 
 class WordToken(BaseModel):
