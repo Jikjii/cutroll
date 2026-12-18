@@ -1,0 +1,333 @@
+"""Offline contract, projection, concurrency and HTTP provider tests."""
+
+import asyncio
+import base64
+import json
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+from fastapi.testclient import TestClient
+
+from api.director import vision_director
+from api.fulfillment import fal_client, meme_client, pexels_client, waterfall
+from api.schemas import (
+    CarouselSlide, DirectRequest, DirectResponse, GeminiDirectorPlan, OutputFormat, TemplateBlueprint,
+)
+from api.tests.test_schemas import fixture
+
+
+def beat(**changes):
+    return {
+        **fixture("direct_response")["beats"][0],
+        "candidate_index": 0, "overlay_type": "none", **changes,
+    }
+
+
+def reply(beats=(), slides=()):
+    return SimpleNamespace(
+        text=json.dumps({"beats": beats, "carousel_slides": slides}),
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=1000, candidates_token_count=900, thoughts_token_count=100,
+        ),
+    )
+
+
+def gemini(response):
+    return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(
+        generate_content=AsyncMock(return_value=response),
+    )))
+
+
+class OfflineTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {
+            "GEMINI_API_KEY": "test-only", "GEMINI_DIRECTOR_MODEL": "", "GEMINI_MODEL": "",
+            "FAL_KEY": "", "FAL_VIDEO_MODEL": "", "PEXELS_API_KEY": "",
+            "KLIPY_API_KEY": "", "GIPHY_API_KEY": "",
+        }))
+        self.enterContext(patch.object(vision_director, "get_template", None))
+        self.enterContext(patch.object(vision_director, "get_dna", None))
+        self.enterContext(patch.object(meme_client, "search_zeitgeist", None))
+        self.req = DirectRequest.model_validate(fixture("direct_request"))
+
+
+class DirectorTests(OfflineTest):
+    def test_endpoint_multimodal_and_clamps(self):
+        from api.main import app
+
+        payload = fixture("direct_request")
+        payload["candidates"] *= 21
+        model = gemini(reply([
+            beat(clause_id=11, start_ms=1300, end_ms=9999, candidate_index=20),
+            beat(clip_start_ms=9000, overlay_type="meme_popup", overlay_text="Before 9",
+                 overlay_start_ms=1100, overlay_duration_ms=700),
+            beat(start_ms=300, end_ms=500, source="ai_video"),
+        ]))
+        with patch.object(app.state, "director_client", model), TestClient(app) as client:
+            response = client.post("/v2/direct", json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = DirectResponse.model_validate(response.json())
+        generate = model.aio.models.generate_content
+        generate.assert_awaited_once()
+        args = generate.await_args.kwargs
+        self.assertEqual(args["model"], "gemini-3.5-flash-lite")
+        self.assertIs(args["config"].response_schema, GeminiDirectorPlan)
+        self.assertEqual(args["config"].response_mime_type, "application/json")
+        parts = args["contents"]
+        self.assertEqual(len(parts), 43)
+        self.assertIn("face", parts[1].text)
+        self.assertEqual(parts[2].inline_data.data, base64.b64decode(payload["reference_face_jpeg_base64"]))
+        candidate = payload["candidates"][0]
+        for key in ("local_identifier", "duration_ms", "aspect_ratio", "clip_score"):
+            self.assertIn(str(candidate[key]), parts[3].text)
+        self.assertEqual(parts[4].inline_data.mime_type, "image/jpeg")
+        self.assertIn('"candidate_index": 19', parts[-2].text)
+        self.assertEqual(result.applied_dna_version, 4)
+        first, second = result.beats
+        self.assertEqual(first.asset_local_identifier, candidate["local_identifier"])
+        self.assertEqual(first.clip_start_ms, 3400)
+        self.assertEqual(first.overlay.type, "callout_card")
+        self.assertEqual(first.overlay.duration_ms, 300)
+        self.assertIsNone(second.asset_local_identifier)
+        self.assertEqual(second.source, "text_card")
+        self.assertEqual((second.start_ms, second.end_ms), (1500, 2900))
+        self.assertEqual([c.text for c in result.clauses], ["Coffee first.", "Always."])
+        self.assertEqual(result.fulfillment_summary.camera_roll_count, 1)
+        self.assertEqual(result.fulfillment_summary.card_count, 1)
+        self.assertAlmostEqual(result.fulfillment_summary.estimated_cost_usd, 0.0028)
+
+    def test_bad_request_and_unusable_response(self):
+        from api.main import app
+
+        model = gemini(reply())
+        payload = fixture("direct_request")
+        with patch.object(app.state, "director_client", model), TestClient(app) as client:
+            for changes in ({"words": []}, {"reference_face_jpeg_base64": "!bad!"}):
+                self.assertEqual(client.post("/v2/direct", json={**payload, **changes}).status_code, 400)
+            model.aio.models.generate_content.assert_not_awaited()
+            self.assertEqual(client.post("/v2/direct", json=payload).status_code, 502)
+            model.aio.models.generate_content.return_value.text = "bad json"
+            self.assertEqual(client.post("/v2/direct", json=payload).status_code, 502)
+
+    async def test_kept_ranges_do_not_reintroduce_retakes(self):
+        model = gemini(reply([
+            beat(end_ms=550, source="text_card"),
+            beat(start_ms=1500, end_ms=2100),
+            beat(start_ms=2000, end_ms=3000),
+        ]))
+        result = await vision_director.direct(self.req, model)
+        self.assertEqual([c.text for c in result.clauses], ["Coffee", "Always."])
+        self.assertEqual(len({c.id for c in result.clauses}), 2)
+        self.assertEqual(result.beats[-1].start_ms, 2100)
+        for b in result.beats:
+            clause = next(c for c in result.clauses if c.id == b.clause_id)
+            self.assertTrue(clause.startMs <= b.start_ms < b.end_ms <= clause.endMs)
+
+    async def test_optional_hooks_and_model_precedence(self):
+        template = TemplateBlueprint(
+            template_id="quick-reveal", name="Reveal", format="video", category="story",
+            description="Quick reveal", target_aspect="9:16", hook_window_ms=1500,
+            default_beat_ms=1400, recommended_dna_tags=[], slots=[dict(
+                slot_index=0, role="hook", layout="fullscreen", min_ms=1200, max_ms=1800,
+                suggested_overlay="stat_badge", suggested_motion="punch_in",
+            )],
+        )
+        vision_director.get_template = Mock(return_value=template)
+        vision_director.get_dna = AsyncMock(return_value=self.req.creator_dna.model_copy(update={"version": 5}))
+        model = gemini(reply([beat()]))
+        os.environ["GEMINI_MODEL"] = "general"
+        result = await vision_director.direct(self.req, model)
+        self.assertEqual(result.applied_dna_version, 5)
+        vision_director.get_dna.assert_awaited_once_with("creator-17")
+        args = model.aio.models.generate_content.await_args.kwargs
+        self.assertEqual(args["model"], "general")
+        self.assertEqual(json.loads(args["contents"][0].text)["template"]["slots"][0]["role"], "hook")
+        os.environ["GEMINI_DIRECTOR_MODEL"] = "special"
+        await vision_director.direct(self.req, model)
+        self.assertEqual(model.aio.models.generate_content.await_args.kwargs["model"], "special")
+
+    async def test_short_pause_stays_in_clause_and_likeness_does_not_spend_budget(self):
+        self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
+        model = gemini(reply([
+            beat(end_ms=550, source="ai_video", visual_prompt="A selfie of the creator"),
+            beat(start_ms=620, source="ai_video", visual_prompt="Steam rising from coffee"),
+        ]))
+        with patch.object(fal_client, "generate_video", return_value="https://fal.test/a.mp4") as fal:
+            result = await vision_director.direct(self.req, model)
+        fal.assert_awaited_once()
+        self.assertEqual(fal.await_args.args[1], "Steam rising from coffee")
+        self.assertEqual([c.text for c in result.clauses], ["Coffee first."])
+        self.assertEqual(result.beats[0].source, "text_card")
+
+    async def test_unconfigured_reactions_and_missing_token_metadata(self):
+        response = reply([beat(source="meme_clip", overlay_type="sticker")])
+        response.usage_metadata = None
+        result = await vision_director.direct(self.req, gemini(response))
+        self.assertEqual(result.beats[0].source, "text_card")
+        self.assertIsNone(result.beats[0].overlay)
+        self.assertGreater(result.fulfillment_summary.estimated_cost_usd, 0)
+
+    async def test_ai_disabled_or_capped_before_generation(self):
+        model = gemini(reply([
+            beat(source="ai_video"), beat(source="ai_video", start_ms=1500, end_ms=2900),
+        ]))
+        self.req.max_ai_clips = 1
+        with patch.object(fal_client, "generate_video", return_value="https://fal.test/a.mp4") as fal:
+            disabled = await vision_director.direct(self.req, model)
+            fal.assert_not_awaited()
+            self.assertEqual(disabled.fulfillment_summary.card_count, 2)
+            self.req.allow_ai_generation = True
+            enabled = await vision_director.direct(self.req, model)
+            fal.assert_awaited_once()
+        self.assertEqual(enabled.fulfillment_summary.ai_video_count, 1)
+        self.assertAlmostEqual(enabled.fulfillment_summary.estimated_cost_usd, 0.1228)
+        self.assertEqual(enabled.beats[-1].source, "text_card")
+
+    async def test_carousel_only_resolves_visible_slides(self):
+        self.req.output_format = OutputFormat.carousel
+        self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
+        slide = fixture("direct_response")["carousel_slides"][0]
+        slides = [{**slide, "index": i, "source": "ai_video"} for i in reversed(range(9))]
+        slides[-1].update(source="camera_roll", candidate_index=0)
+        model = gemini(reply([beat(source="ai_video")], slides))
+        with patch.object(fal_client, "generate_video", return_value="https://fal.test/a.mp4") as fal:
+            result = await vision_director.direct(self.req, model)
+            fal.assert_awaited_once()
+        self.assertFalse(result.beats)
+        self.assertEqual([s.index for s in result.carousel_slides], list(range(8)))
+        self.assertEqual(result.carousel_slides[0].asset_local_identifier, "coffee-01/L0/001")
+        self.assertEqual(result.fulfillment_summary.card_count, 6)
+        self.assertEqual(result.fulfillment_summary.ai_video_count, 1)
+        with self.assertRaises(vision_director.DirectorError):
+            await vision_director.direct(self.req, gemini(reply(slides=slides[:4])))
+
+
+class ProviderTests(OfflineTest):
+    async def test_direct_and_queued_fal(self):
+        os.environ["FAL_KEY"] = "test-fal"
+        queue = "https://queue.fal.run/example/model/requests/abc"
+        url = "https://media.test/generated.mp4"
+        replies = iter([
+            {"video": {"url": url}},
+            {"request_id": "abc", "status_url": queue + "/status", "response_url": queue},
+            {"status": "IN_PROGRESS"}, {"status": "COMPLETED"}, {"video": {"url": url}},
+        ])
+        requests = []
+
+        def handle(request):
+            requests.append(request)
+            return httpx.Response(200, json=next(replies))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            self.assertEqual(await fal_client.generate_video(client, "pour"), url)
+            os.environ["FAL_VIDEO_MODEL"] = "example/model"
+            with patch("api.fulfillment.fal_client.asyncio.sleep", new_callable=AsyncMock):
+                self.assertEqual(await fal_client.generate_video(client, "pour"), url)
+        self.assertEqual(requests[0].url.path, "/fal-ai/h3-max-turbo")
+        self.assertEqual(requests[0].headers["Authorization"], "Key test-fal")
+        self.assertEqual(requests[0].extensions["timeout"]["read"], 12)
+        body = json.loads(requests[0].content)
+        self.assertEqual((body["duration"], body["aspect_ratio"]), (3, "9:16"))
+        self.assertEqual(requests[1].url.path, "/example/model")
+        self.assertEqual([str(r.url) for r in requests[2:]], [queue + "/status"] * 2 + [queue])
+
+    async def test_timeout_to_portrait_stock_then_card(self):
+        os.environ.update(FAL_KEY="test-fal", PEXELS_API_KEY="test-stock")
+        requests = []
+        files = [
+            {"width": w, "height": h, "file_type": fmt, "link": f"https://video.test/{i}"}
+            for i, (w, h, fmt) in enumerate([
+                (1920, 1080, "video/mp4"), (1080, 1920, "video/webm"),
+                (360, 640, "video/mp4"), (1080, 1920, "video/mp4"),
+            ])
+        ]
+
+        async def handle(request):
+            requests.append(request)
+            if request.url.host == "fal.run":
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={"videos": [{"video_files": files}]})
+
+        self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
+        model = gemini(reply([beat(source="ai_video")]))
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        with patch.object(fal_client, "TIMEOUT", 0.02), patch.object(httpx, "AsyncClient", return_value=client):
+            result = await asyncio.wait_for(vision_director.direct(self.req, model), 1)
+        self.assertEqual(result.beats[0].remote_asset_url, "https://video.test/3")
+        self.assertEqual(result.fulfillment_summary.stock_count, 1)
+        self.assertAlmostEqual(result.fulfillment_summary.estimated_cost_usd, 0.0028)
+        self.assertEqual(requests[-1].url.params["orientation"], "portrait")
+        self.assertEqual(requests[-1].url.params["query"], "pour over coffee")
+        self.assertEqual(requests[-1].extensions["timeout"]["read"], 5)
+        files.clear()
+        os.environ["FAL_KEY"] = ""
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        with patch.object(httpx, "AsyncClient", return_value=client):
+            result = await vision_director.direct(self.req, model)
+        self.assertEqual(result.fulfillment_summary.card_count, 1)
+        self.assertIsNone(result.beats[0].remote_asset_url)
+
+    async def test_reaction_lookup_order_and_sticker_urls(self):
+        os.environ.update(KLIPY_API_KEY="test-klipy", GIPHY_API_KEY="test-giphy")
+        meme_client.search_zeitgeist = Mock(return_value=[
+            {"kind": "sound_trope", "asset_url": "https://local.test/sound"},
+            {"kind": "reaction_gif", "item_id": "yawn", "asset_url": "https://local.test/yawn.gif"},
+        ])
+        requests = []
+
+        def handle(request):
+            requests.append(request)
+            if request.url.host == "api.klipy.com":
+                if "/stickers/" in request.url.path:
+                    return httpx.Response(503)
+                files = {"md": {"gif": {"url": "https://klipy.test/yawn.gif"}}}
+                return httpx.Response(200, json={"data": {"data": [{"id": 7, "file": files}]}})
+            images = {"original": {"url": "https://giphy.test/yawn.gif"}}
+            return httpx.Response(200, json={"data": [{"id": "abc", "images": images}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            local = await meme_client.search_reaction(client, "tired")
+            self.assertEqual(local.meme_id, "yawn")
+            self.assertFalse(requests)
+            meme_client.search_zeitgeist = None
+            self.assertEqual((await meme_client.search_reaction(client, "tired")).meme_id, "7")
+            sticker = await meme_client.search_reaction(client, "tired", sticker=True)
+            self.assertEqual(sticker.url, "https://giphy.test/yawn.gif")
+        self.assertEqual(requests[-1].url.path, "/v1/stickers/search")
+        self.assertEqual(requests[-1].extensions["timeout"]["read"], 4)
+
+    async def test_parallel_beats_slides_and_camera_roll_overlay(self):
+        # A sequential implementation cannot pass the barrier.
+        entered = []
+        ready = asyncio.Event()
+
+        async def lookup(client, query, **kwargs):
+            entered.append(query)
+            if len(entered) == 4:
+                ready.set()
+            await ready.wait()
+            if "humor" in kwargs:
+                return meme_client.Reaction("https://media.test/yawn.gif", "yawn")
+            return "https://media.test/file.mp4"
+
+        result = DirectResponse.model_validate(fixture("direct_response"))
+        result.beats[0].overlay.asset_url = None
+        result.beats[1].remote_asset_url = None
+        slides = [CarouselSlide(index=i, headline="A", body="B", source=source,
+                                visual_prompt="C", overlay_style="clean_bold")
+                  for i, source in enumerate(["meme_clip", "ai_video"])]
+        with (
+            patch.object(meme_client, "search_reaction", side_effect=lookup),
+            patch.object(fal_client, "generate_video", side_effect=lookup),
+            patch.object(pexels_client, "search_video", side_effect=lookup),
+        ):
+            summary = await asyncio.wait_for(waterfall.fulfill(
+                result.beats, slides, humor=None, input_tokens=0, output_tokens=0,
+            ), 2)
+        self.assertEqual(len(entered), 4)
+        self.assertEqual(result.beats[0].overlay.asset_url, "https://media.test/yawn.gif")
+        self.assertEqual((summary.camera_roll_count, summary.ai_video_count,
+                          summary.stock_count, summary.meme_count), (1, 1, 1, 1))
