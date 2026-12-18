@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from api.director import vision_director
 from api.fulfillment import fal_client, meme_client, pexels_client, waterfall
 from api.schemas import (
-    CarouselSlide, DirectRequest, DirectResponse, GeminiDirectorPlan, OutputFormat, TemplateBlueprint, WordToken,
+    CarouselSlide, CreatorDNA, DirectRequest, DirectResponse, GeminiDirectorPlan, OutputFormat, TemplateBlueprint, WordToken,
 )
 from api.tests.test_schemas import fixture
 
@@ -74,7 +74,7 @@ class DirectorTests(OfflineTest):
         self.assertEqual((first.overlay.type, first.overlay.position), ("callout_card", "top"))
         self.assertEqual((first.overlay.start_offset_ms, first.overlay.duration_ms), (0, 1))
         self.assertEqual((second.start_ms, second.end_ms), (1500, 2900))
-        self.assertEqual((second.source, second.confidence), ("text_card", 1))
+        self.assertEqual((second.source, second.confidence), ("backdrop", 1))
 
     def test_normalizes_sources_without_selecting_unrelated_footage(self):
         slide = fixture("direct_response")["carousel_slides"][0]
@@ -85,7 +85,7 @@ class DirectorTests(OfflineTest):
         self.assertIsNone(plan.beats[0].candidate_index)
         self.assertEqual(plan.beats[0].visual_confidence, 0)
         self.assertEqual(plan.beats[0].fallback_source, "text_card")
-        self.assertEqual((plan.carousel_slides[0].source, plan.carousel_slides[0].index), ("text_card", 0))
+        self.assertEqual((plan.carousel_slides[0].source, plan.carousel_slides[0].index), ("talking_head", 0))
 
     async def test_validation_retry_includes_compact_errors_and_counts_both_attempts(self):
         model = gemini(reply())
@@ -190,14 +190,13 @@ class DirectorTests(OfflineTest):
         first, second = result.beats
         self.assertEqual(first.asset_local_identifier, candidate["local_identifier"])
         self.assertEqual(first.clip_start_ms, 3400)
-        self.assertEqual(first.overlay.type, "callout_card")
-        self.assertEqual(first.overlay.duration_ms, 300)
+        self.assertIsNone(first.overlay)
         self.assertIsNone(second.asset_local_identifier)
-        self.assertEqual(second.source, "text_card")
+        self.assertEqual(second.source, "backdrop")
         self.assertEqual((second.start_ms, second.end_ms), (1500, 2900))
         self.assertEqual([c.text for c in result.clauses], ["Coffee first.", "Always."])
         self.assertEqual(result.fulfillment_summary.camera_roll_count, 1)
-        self.assertEqual(result.fulfillment_summary.card_count, 1)
+        self.assertEqual(result.fulfillment_summary.card_count, 0)
         self.assertAlmostEqual(result.fulfillment_summary.estimated_cost_usd, 0.0028)
 
     def test_bad_request_and_unusable_response(self):
@@ -239,12 +238,12 @@ class DirectorTests(OfflineTest):
             beat(end_ms=200), beat(start_ms=350, end_ms=2300),
         ]))
         result = await vision_director.direct(self.req, model)
-        ranges = [(0, 200), (350, 1420), (1921, 2300)]
-        self.assertEqual([c.text for c in result.clauses], ["I", "tried it", "twice"])
+        ranges = [(0, 200), (350, 620), (1120, 1420), (1921, 2300)]
+        self.assertEqual([c.text for c in result.clauses], ["I", "tried", "it", "twice"])
         self.assertEqual([(c.startMs, c.endMs) for c in result.clauses], ranges)
         self.assertEqual([(b.start_ms, b.end_ms) for b in result.beats], ranges)
         self.assertEqual([b.clause_id for b in result.beats], [c.id for c in result.clauses])
-        self.assertEqual(len({c.id for c in result.clauses}), 3)
+        self.assertEqual(len({c.id for c in result.clauses}), 4)
 
     async def test_duplicate_identifiers_demote_even_across_candidate_indices(self):
         self.req.candidates *= 2
@@ -258,6 +257,7 @@ class DirectorTests(OfflineTest):
         self.assertEqual(stock.await_args.args[1], "A rainy city street")
 
     async def test_weak_matches_route_to_generation_and_reactions(self):
+        self.req.creator_dna.allow_ai_video = True
         self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
         model = gemini(reply([
             beat(visual_confidence=0.64, cleaned_text="Medieval blacksmith hammering a glowing sword"),
@@ -306,9 +306,10 @@ class DirectorTests(OfflineTest):
         self.assertTrue(all(b.overlay is None for b in result.beats))
 
     async def test_demotion_respects_ai_budget_and_threshold(self):
+        self.req.creator_dna.allow_ai_video = True
         self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
         model = gemini(reply([
-            beat(end_ms=550, visual_confidence=0.65),
+            beat(end_ms=550, visual_confidence=0.75),
             beat(start_ms=620, cleaned_text="A medieval forge"),
             beat(start_ms=1500, end_ms=2900, cleaned_text="A futuristic city"),
         ]))
@@ -374,6 +375,7 @@ class DirectorTests(OfflineTest):
         self.assertEqual(model.aio.models.generate_content.await_args.kwargs["model"], "special")
 
     async def test_short_pause_stays_in_clause_and_likeness_does_not_spend_budget(self):
+        self.req.creator_dna.allow_ai_video = True
         self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
         model = gemini(reply([
             beat(end_ms=550, source="ai_video", visual_prompt="A selfie of the creator"),
@@ -384,15 +386,14 @@ class DirectorTests(OfflineTest):
         fal.assert_awaited_once()
         self.assertEqual(fal.await_args.args[1], "Steam rising from coffee")
         self.assertEqual([c.text for c in result.clauses], ["Coffee first."])
-        self.assertEqual(result.beats[0].source, "text_card")
+        self.assertEqual(result.beats[0].source, "backdrop")
 
     async def test_unconfigured_reactions_and_missing_token_metadata(self):
         response = reply([beat(source="meme_clip", overlay_type="sticker")])
         response.usage_metadata = None
         result = await vision_director.direct(self.req, gemini(response))
-        self.assertEqual(result.beats[0].source, "text_card")
-        self.assertEqual(result.beats[0].overlay.type, "callout_card")
-        self.assertIsNone(result.beats[0].overlay.asset_url)
+        self.assertEqual(result.beats[0].source, "backdrop")
+        self.assertIsNone(result.beats[0].overlay)
         self.assertGreater(result.fulfillment_summary.estimated_cost_usd, 0)
 
     async def test_ai_disabled_or_capped_before_generation(self):
@@ -403,16 +404,18 @@ class DirectorTests(OfflineTest):
         with patch.object(fal_client, "generate_video", return_value="https://fal.test/a.mp4") as fal:
             disabled = await vision_director.direct(self.req, model)
             fal.assert_not_awaited()
-            self.assertEqual(disabled.fulfillment_summary.card_count, 2)
+            self.assertEqual(disabled.fulfillment_summary.card_count, 0)
+            self.req.creator_dna.allow_ai_video = True
             self.req.allow_ai_generation = True
             enabled = await vision_director.direct(self.req, model)
             fal.assert_awaited_once()
         self.assertEqual(enabled.fulfillment_summary.ai_video_count, 1)
         self.assertAlmostEqual(enabled.fulfillment_summary.estimated_cost_usd, 0.1228)
-        self.assertEqual(enabled.beats[-1].source, "text_card")
+        self.assertEqual(enabled.beats[-1].source, "backdrop")
 
     async def test_carousel_only_resolves_visible_slides(self):
         self.req.output_format = OutputFormat.carousel
+        self.req.creator_dna.allow_ai_video = True
         self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
         slide = fixture("direct_response")["carousel_slides"][0]
         slides = [{**slide, "index": i, "source": "ai_video"} for i in reversed(range(9))]
@@ -424,7 +427,7 @@ class DirectorTests(OfflineTest):
         self.assertFalse(result.beats)
         self.assertEqual([s.index for s in result.carousel_slides], list(range(8)))
         self.assertEqual(result.carousel_slides[0].asset_local_identifier, "coffee-01/L0/001")
-        self.assertEqual(result.fulfillment_summary.card_count, 6)
+        self.assertEqual(result.fulfillment_summary.card_count, 0)
         self.assertEqual(result.fulfillment_summary.ai_video_count, 1)
         with self.assertRaises(vision_director.DirectorError):
             await vision_director.direct(self.req, gemini(reply(slides=slides[:4])))
@@ -481,8 +484,8 @@ class ProviderTests(OfflineTest):
         with patch.object(httpx, "AsyncClient", return_value=client), self.assertLogs(
             "api.fulfillment", level="WARNING"
         ) as logs:
-            summary = await waterfall.fulfill([], [slide], humor=None, input_tokens=0, output_tokens=0)
-        self.assertEqual(summary.card_count, 1)
+            summary = await waterfall.fulfill([], [slide], humor=None, creator_dna=CreatorDNA(allow_ai_video=True), input_tokens=0, output_tokens=0)
+        self.assertEqual(summary.card_count, 0)
         fal, stock = logs.output
         self.assertIn("fal lookup failed HTTP 422", fal)
         self.assertIn("https://fal.run/minimax/h3-max-turbo/text-to-video", fal)
@@ -494,7 +497,7 @@ class ProviderTests(OfflineTest):
         self.assertNotIn("test-stock", stock)
         self.assertNotIn("private", stock)
 
-    async def test_timeout_to_portrait_stock_then_card(self):
+    async def test_timeout_to_portrait_stock_then_backdrop(self):
         os.environ.update(FAL_KEY="test-fal", PEXELS_API_KEY="test-stock")
         requests = []
         files = [
@@ -511,6 +514,7 @@ class ProviderTests(OfflineTest):
                 await asyncio.Event().wait()
             return httpx.Response(200, json={"videos": [{"video_files": files}]})
 
+        self.req.creator_dna.allow_ai_video = True
         self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
         model = gemini(reply([beat(source="ai_video")]))
         client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
@@ -527,7 +531,7 @@ class ProviderTests(OfflineTest):
         client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
         with patch.object(httpx, "AsyncClient", return_value=client):
             result = await vision_director.direct(self.req, model)
-        self.assertEqual(result.fulfillment_summary.card_count, 1)
+        self.assertEqual(result.fulfillment_summary.card_count, 0)
         self.assertIsNone(result.beats[0].remote_asset_url)
 
     async def test_reaction_lookup_order_and_sticker_urls(self):
@@ -605,7 +609,7 @@ class ProviderTests(OfflineTest):
             patch.object(pexels_client, "search_video", side_effect=lookup),
         ):
             summary = await asyncio.wait_for(waterfall.fulfill(
-                result.beats, slides, humor=None, input_tokens=0, output_tokens=0,
+                result.beats, slides, humor=None, creator_dna=CreatorDNA(allow_ai_video=True), input_tokens=0, output_tokens=0,
             ), 2)
         self.assertEqual(len(entered), 4)
         self.assertEqual(result.beats[0].overlay.asset_url, "https://media.test/yawn.gif")

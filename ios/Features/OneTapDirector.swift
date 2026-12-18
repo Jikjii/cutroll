@@ -101,13 +101,17 @@ final class DirectedTake: Hashable {
         beat.source == .memeClip || beat.overlay?.type == .memePopup
     }
 
-    /// Drops a meme popup, or replaces a meme clip with camera roll (or a text card).
+    /// Drops a meme popup, or restores the base visual.
     @discardableResult
     func rejectMeme(beatId: Int) -> EDLBeat? {
         guard let beat = findBeat(beatId), hasMeme(beat) else { return nil }
         var updated = beat.overlay?.type == .memePopup ? beat.withOverlay(nil) : beat
         if updated.source == .memeClip {
-            updated = nextCandidate(for: updated).map { updated.withCameraRoll($0) } ?? updated.asTextCard()
+            if mode == .talkingHeadBRoll {
+                updated = updated.baseVisual(.talkingHead)
+            } else {
+                updated = nextCandidate(for: updated).map { updated.withCameraRoll($0) } ?? updated.baseVisual(.backdrop)
+            }
         }
         replace(updated)
         return beat
@@ -121,6 +125,7 @@ final class DirectedTake: Hashable {
             version: plan.version, outputFormat: plan.outputFormat, templateId: plan.templateId,
             clauses: plan.clauses, beats: beats, carouselSlides: plan.carouselSlides,
             appliedDNAVersion: plan.appliedDNAVersion,
+            retentionReport: plan.retentionReport, eyeAnchor: plan.eyeAnchor, loopCrossfadeMs: plan.loopCrossfadeMs,
             fulfillmentSummary: FulfillmentSummary(
                 cameraRollCount: beats.filter { $0.source == .cameraRoll }.count,
                 aiVideoCount: beats.filter { $0.source == .aiVideo }.count,
@@ -154,8 +159,8 @@ extension EDLBeat {
                        rationale: "Swapped by creator", cleanedText: cleanedText)
     }
 
-    func asTextCard() -> EDLBeat {
-        EDLBeat(id: id, clauseId: clauseId, startMs: startMs, endMs: endMs, source: .textCard, layout: layout,
+    func baseVisual(_ source: BeatSource) -> EDLBeat {
+        EDLBeat(id: id, clauseId: clauseId, startMs: startMs, endMs: endMs, source: source, layout: .fullscreen,
                 motion: motion, sfx: sfx, assetLocalIdentifier: nil, remoteAssetURL: nil, clipStartMs: 0,
                 visualPrompt: visualPrompt, fallbackQuery: fallbackQuery, overlay: overlay,
                 confidence: confidence, rationale: rationale, cleanedText: cleanedText)
@@ -217,12 +222,15 @@ final class OneTapDirector {
         let faceManager = face
         let learnsFace = mode == .talkingHeadBRoll
         async let learnedFace = Self.learnFaceIfNeeded(learnsFace, face: faceManager, recording: url)
+        let analyze = learnsFace && defaults.outputFormat == .video
+        async let signals: RetentionSignals? = analyze ? await RetentionSignalExtractor.extract(from: url) : nil
         let shortlisted = await shortlist(for: words)
         detail = shortlisted.isEmpty
-            ? "No matching clips yet — AI & stock will fill in"
+            ? "No matching clips yet"
             : "\(shortlisted.count) clips shortlisted"
         let candidates = await packer.pack(shortlisted)
         _ = await learnedFace
+        let retention = await signals
         try Task.checkCancellation()
 
         stage = .directing
@@ -235,7 +243,7 @@ final class OneTapDirector {
             templateId: defaults.templateId,
             creatorDNA: store.activeDNA,
             referenceFaceJPEGBase64: face.loadBase64(),
-            candidates: candidates
+            candidates: candidates, retentionSignals: retention
         )
         let response = try await client.direct(request)
         let counts = response.fulfillmentSummary

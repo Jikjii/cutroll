@@ -20,8 +20,27 @@ enum V2MultiTrackCompositor {
     }
 
     static func visualRamp(size: CGSize, preferred: CGAffineTransform, rect: CGRect,
-                           motion: CameraMotion, source: BeatSource?) -> V2TimelineMath.Ramp {
+                           motion: CameraMotion, source: BeatSource?,
+                           eyeAnchor: EyeAnchor? = nil, zoomScale: Double = 1.12) -> V2TimelineMath.Ramp {
         let oriented = CGRect(origin: .zero, size: size).applying(preferred)
+        if source == .talkingHead, motion == .punchIn {
+            // Anchor coordinates are already upright. Limit displacement to
+            // the overscan available so off-axis faces never expose an edge.
+            let zoom = CGFloat(min(1.15, max(1.10, zoomScale)))
+            let scale = max(rect.width / oriented.width, rect.height / oriented.height) * zoom
+            let width = oriented.width * scale, height = oriented.height * scale
+            let desiredX = rect.midX - CGFloat(eyeAnchor?.x ?? 0.5) * width
+            let desiredY = eyeAnchor.map { rect.minY + rect.height / 3 - CGFloat($0.y) * height }
+                ?? (rect.midY - height / 2)
+            let x = min(rect.minX, max(rect.maxX - width, desiredX))
+            let y = min(rect.minY, max(rect.maxY - height, desiredY))
+            let locked = preferred
+                .concatenating(CGAffineTransform(translationX: -oriented.minX, y: -oriented.minY))
+                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                .concatenating(CGAffineTransform(translationX: x, y: y))
+            let base = V2TimelineMath.ramp(size: size, preferred: preferred, rect: rect, motion: .none)
+            return V2TimelineMath.Ramp(from: base.from, to: locked, rect: rect)
+        }
         guard source == .memeClip, let fit = memeFrame(size: oriented.size, in: rect) else {
             return V2TimelineMath.ramp(size: size, preferred: preferred, rect: rect, motion: motion)
         }
@@ -50,7 +69,8 @@ enum V2MultiTrackCompositor {
         }
 
         func insert(into destination: AVMutableCompositionTrack, window: Window, offset: Int,
-                    rect: CGRect, motion: CameraMotion, visualSource: BeatSource? = nil) throws -> Placement {
+                    rect: CGRect, motion: CameraMotion, visualSource: BeatSource? = nil,
+                    eyeAnchor: EyeAnchor? = nil, zoomScale: Double = 1.12) throws -> Placement {
             let source = ExportTimeline.brollSourceRange(requestedStartMs: offset, windowMs: window.duration,
                                                          assetDurationMs: VideoExporter.ms(range.duration))
             let selection = CMTimeRange(start: range.start + VideoExporter.time(source.startMs),
@@ -62,23 +82,36 @@ enum V2MultiTrackCompositor {
                                            toDuration: VideoExporter.time(window.duration))
             }
             let ramp = V2MultiTrackCompositor.visualRamp(size: size, preferred: orientation, rect: rect,
-                                                         motion: motion, source: visualSource)
-            return Placement(id: destination.trackID, ramp: ramp)
+                                                         motion: motion, source: visualSource,
+                                                         eyeAnchor: eyeAnchor, zoomScale: zoomScale)
+            return Placement(id: destination.trackID, ramp: ramp,
+                             punch: visualSource == .talkingHead && motion == .punchIn)
         }
     }
 
     private struct Placement: Sendable {
         let id: CMPersistentTrackID
         let ramp: V2TimelineMath.Ramp
+        let punch: Bool
+
+        func animationRange(_ range: CMTimeRange) -> CMTimeRange {
+            guard punch else { return range }
+            return CMTimeRange(start: range.start, duration: CMTimeMinimum(range.duration, VideoExporter.time(100)))
+        }
 
         func instruction(_ range: CMTimeRange) -> AVVideoCompositionLayerInstruction {
             let layer = AVMutableVideoCompositionLayerInstruction()
             layer.trackID = id
-            layer.setTransformRamp(fromStart: ramp.from, toEnd: ramp.to, timeRange: range)
+            let animation = animationRange(range)
+            layer.setTransformRamp(fromStart: ramp.from, toEnd: ramp.to, timeRange: animation)
             // Crop is specified in the source buffer's clean aperture, before
             // orientation, scaling and translation into the output window.
             layer.setCropRectangleRamp(fromStartCropRectangle: ramp.rect.applying(ramp.from.inverted()),
-                                       toEndCropRectangle: ramp.rect.applying(ramp.to.inverted()), timeRange: range)
+                                       toEndCropRectangle: ramp.rect.applying(ramp.to.inverted()), timeRange: animation)
+            if animation.end < range.end {
+                layer.setTransform(ramp.to, at: animation.end)
+                layer.setCropRectangle(ramp.rect.applying(ramp.to.inverted()), at: animation.end)
+            }
             return layer
         }
     }
@@ -91,16 +124,16 @@ enum V2MultiTrackCompositor {
     private enum Visual {
         case clip(Clip, Int)
         case image(UIImage)
-        case card
+        case unavailable
     }
 
     private static func resolve(_ window: Window, head: Clip?, files: [String: URL]) async -> Visual {
-        guard let beat = window.beat else { return .card }
+        guard let beat = window.beat else { return .unavailable }
         switch beat.source {
         case .talkingHead:
             if let head { return .clip(head, max(0, window.sourceStart - VideoExporter.ms(head.range.start))) }
         case .cameraRoll:
-            guard let asset = V2MediaFrames.photoAsset(beat.assetLocalIdentifier) else { return .card }
+            guard let asset = V2MediaFrames.photoAsset(beat.assetLocalIdentifier) else { return .unavailable }
             if asset.mediaType == .video {
                 let options = PHVideoRequestOptions()
                 options.version = .current
@@ -114,12 +147,12 @@ enum V2MultiTrackCompositor {
                 if let video, let clip = await Clip.load(video) { return .clip(clip, beat.clipStartMs) }
             } else if let image = await V2MediaFrames.photo(asset) { return .image(image) }
         case .stockVideo, .aiVideo, .memeClip:
-            guard let key = beat.remoteAssetURL, let url = files[key] else { return .card }
+            guard let key = beat.remoteAssetURL, let url = files[key] else { return .unavailable }
             if let image = V2MediaFrames.still(url) { return .image(image) }
             if let clip = await Clip.load(AVURLAsset(url: url)) { return .clip(clip, beat.clipStartMs) }
-        case .textCard: break
+        case .textCard, .backdrop: break
         }
-        return .card
+        return .unavailable
     }
 
     private static func track(_ media: AVMediaType, in composition: AVMutableComposition) throws -> AVMutableCompositionTrack {
@@ -129,20 +162,44 @@ enum V2MultiTrackCompositor {
     }
 
     private static func audio(_ source: AVAssetTrack, segments: [TimelineSegment], windows: [Window],
-                              in composition: AVMutableComposition, total: Int) async throws -> AVMutableAudioMix {
+                              in composition: AVMutableComposition, total: Int,
+                              loopCrossfadeMs: Int) async throws -> AVMutableAudioMix {
         let voice = try track(.audio, in: composition)
         let level = AVMutableAudioMixInputParameters(track: voice)
+        var parameters = [level]
+        // Move the opening samples to a second lane under the last word.
+        // Stretch the rest of the opening slightly to recover lip sync by
+        // the next cut, without replaying the first consonant at the seam.
+        let firstDuration = segments.first?.durationMs ?? 0
+        let overlap = max(0, min(loopCrossfadeMs, 40, firstDuration / 10, (segments.last?.durationMs ?? 0) / 2))
+        if overlap > 0, let first = segments.first {
+            let wrap = try track(.audio, in: composition)
+            let gain = AVMutableAudioMixInputParameters(track: wrap)
+            let opening = VideoExporter.range(first.sourceStartMs, first.sourceStartMs + overlap)
+            try wrap.insertTimeRange(opening, of: source, at: VideoExporter.time(total - overlap))
+            gain.setVolumeRamp(fromStartVolume: 0, toEndVolume: 1,
+                               timeRange: VideoExporter.range(total - overlap, total))
+            parameters.append(gain)
+        }
         for segment in segments {
-            try voice.insertTimeRange(VideoExporter.range(segment.sourceStartMs, segment.sourceEndMs),
-                                      of: source, at: VideoExporter.time(segment.compStartMs))
+            let start = segment.compStartMs, end = segment.compEndMs
+            let skip = start == 0 ? overlap : 0
+            let selection = VideoExporter.range(segment.sourceStartMs + skip, segment.sourceEndMs)
+            try voice.insertTimeRange(selection, of: source, at: VideoExporter.time(start))
+            if skip > 0 {
+                voice.scaleTimeRange(CMTimeRange(start: .zero, duration: selection.duration),
+                                     toDuration: VideoExporter.time(segment.durationMs))
+                level.audioTimePitchAlgorithm = .timeDomain
+            }
             let fade = min(4, segment.durationMs / 2)
-            if fade > 0 {
-                let start = segment.compStartMs, end = segment.compEndMs
+            if fade > 0 && skip == 0 {
                 level.setVolumeRamp(fromStartVolume: 0, toEndVolume: 1, timeRange: VideoExporter.range(start, start + fade))
-                level.setVolumeRamp(fromStartVolume: 1, toEndVolume: 0, timeRange: VideoExporter.range(end - fade, end))
+            }
+            let release = end == total && overlap > 0 ? overlap : fade
+            if release > 0 {
+                level.setVolumeRamp(fromStartVolume: 1, toEndVolume: 0, timeRange: VideoExporter.range(end - release, end))
             }
         }
-        var parameters = [level]
         // Reuse lanes only once their previous cue has finished ringing.
         var lanes: [(track: AVMutableCompositionTrack, end: CMTime)] = []
         for window in windows {
@@ -180,11 +237,19 @@ enum V2MultiTrackCompositor {
             throw VideoExporterError.noMediaTracks
         }
         let audioRange = try await source.load(.timeRange)
-        let segments = V2TimelineMath.segments(plan.clauses, durationMs: VideoExporter.ms(audioRange.end))
+        var limit = VideoExporter.ms(audioRange.end)
+        if plan.loopCrossfadeMs > 0, let last = plan.beats.last {
+            limit = min(limit, last.endMs)
+            if let wordEnd = words.filter({ $0.startMs < limit && $0.endMs > last.startMs }).map(\.endMs).max() {
+                limit = min(limit, wordEnd)
+            }
+        }
+        let segments = V2TimelineMath.segments(plan.clauses, durationMs: limit)
         guard let total = segments.last?.compEndMs else { throw VideoExporterError.emptyPlan }
         let windows = V2TimelineMath.windows(plan.beats, segments: segments)
         let composition = AVMutableComposition()
-        let mix = try await audio(source, segments: segments, windows: windows, in: composition, total: total)
+        let mix = try await audio(source, segments: segments, windows: windows, in: composition, total: total,
+                                  loopCrossfadeMs: plan.loopCrossfadeMs)
         let head = await Clip.load(AVURLAsset(url: talkingHeadURL ?? voiceoverURL))
         let base = try track(.video, in: composition)
         let foreground = try track(.video, in: composition)
@@ -200,8 +265,8 @@ enum V2MultiTrackCompositor {
             let rects = V2TimelineMath.rects(layout)
             let visual = await resolve(window, head: head, files: files)
             var layers: [Placement] = []
-            var fallback = beat != nil
-            if layout != .fullscreen || beat == nil, let head {
+            var fallback = true
+            if layout != .fullscreen, let head {
                 let offset = max(0, window.sourceStart - VideoExporter.ms(head.range.start))
                 if let placed = try? head.insert(into: base, window: window, offset: offset,
                                                  rect: rects.primary, motion: .none) { layers.append(placed) }
@@ -215,7 +280,8 @@ enum V2MultiTrackCompositor {
                 }
                 if let placed = try? clip.insert(into: foreground, window: window, offset: offset,
                                                  rect: rects.visual, motion: beat?.motion ?? .none,
-                                                 visualSource: beat?.source) {
+                                                 visualSource: beat?.source, eyeAnchor: plan.eyeAnchor,
+                                                 zoomScale: dna?.zoomScale ?? 1.12) {
                     layers.append(placed)
                     fallback = false
                 }
@@ -231,7 +297,14 @@ enum V2MultiTrackCompositor {
                                             end: window.end, pop: false))
                     fallback = false
                 }
-            case .card: break
+            case .unavailable: break
+            }
+            if fallback, layers.isEmpty, let head {
+                let offset = max(0, window.sourceStart - VideoExporter.ms(head.range.start))
+                layers.append(try head.insert(into: base, window: window, offset: offset,
+                                              rect: V2TimelineMath.canvas, motion: beat?.motion ?? .none,
+                                              visualSource: .talkingHead, eyeAnchor: plan.eyeAnchor,
+                                              zoomScale: dna?.zoomScale ?? 1.12))
             }
             if layers.isEmpty {
                 if blank == nil {
@@ -241,18 +314,18 @@ enum V2MultiTrackCompositor {
                 guard let blank else { throw VideoExporterError.compositionFailed("Missing backing video") }
                 layers.append(try blank.insert(into: base, window: window, offset: 0,
                                                rect: V2TimelineMath.canvas, motion: .none))
-                if beat == nil { fallback = true }
             }
-            if fallback {
+            if beat?.source == .textCard, dna?.allowTextCards == true {
                 let prompt = beat?.cleanedText ?? beat?.visualPrompt ?? ""
                 if let item = V2OverlayLayerBuilder.card(prompt.isEmpty ? window.text : prompt, window: window, art: art) {
                     backgrounds.append(item)
                 }
             }
-            if let overlay = beat?.overlay {
+            if head == nil, let overlay = beat?.overlay, overlay.position == .top {
                 var image: UIImage?
                 if let key = overlay.assetURL, let url = files[key] { image = await V2MediaFrames.frame(url) }
-                if let item = V2OverlayLayerBuilder.overlay(overlay, beatStart: window.start, image: image, art: art) {
+                if (image != nil || (overlay.type != .memePopup && overlay.type != .sticker)),
+                   let item = V2OverlayLayerBuilder.overlay(overlay, beatStart: window.start, image: image, art: art) {
                     overlays.append(item)
                 }
             }
@@ -357,12 +430,13 @@ enum V2MultiTrackCompositor {
             }
             let canvas = V2TimelineMath.canvas
             let t = request.compositionTime
-            let fraction = CGFloat((t - scene.timeRange.start).seconds / scene.timeRange.duration.seconds)
-            func blend(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * fraction }
             func flip(_ rect: CGRect) -> CGRect { rect.offsetBy(dx: 0, dy: canvas.height - 2 * rect.midY) }
             var frame = CIImage(color: .black).cropped(to: canvas)
             for placement in scene.placements {
                 guard let buffer = request.sourceFrame(byTrackID: placement.id) else { continue }
+                let animation = placement.animationRange(scene.timeRange)
+                let fraction = CGFloat(min(1, (t - animation.start).seconds / animation.duration.seconds))
+                func blend(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * fraction }
                 let a = placement.ramp.from, b = placement.ramp.to
                 let transform = CGAffineTransform(a: blend(a.a, b.a), b: blend(a.b, b.b), c: blend(a.c, b.c),
                                                   d: blend(a.d, b.d), tx: blend(a.tx, b.tx), ty: blend(a.ty, b.ty))

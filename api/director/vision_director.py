@@ -15,15 +15,14 @@ from api.dna.store import get_dna
 from api.fulfillment.waterfall import fulfill
 from api.templates.registry import get_template
 from api.schemas import (
-    BeatOverlay, BeatSource, CandidateClipInput, CarouselSlide, CreatorDNA, DirectRequest, DirectResponse,
+    BeatLayout, BeatOverlay, BeatSource, CandidateClipInput, CarouselSlide, CreatorDNA, DirectRequest, DirectResponse,
     EDLBeat, EDLClause, GeminiBeatDecision, GeminiDirectorPlan, GeminiSlideDecision,
     OutputFormat, OverlayType, SfxCue, TemplateBlueprint, WordToken,
 )
 
-from . import optional_lookup
+from . import optional_lookup, prosody
 from .prompts import MAX_STRIPS, SYSTEM_PROMPT, build_parts
 
-MAX_PAUSE_MS = 500
 logger = logging.getLogger(__name__)
 
 
@@ -57,6 +56,10 @@ async def _personalize(req: DirectRequest) -> tuple[DirectRequest, TemplateBluep
             logger.warning("Ignoring invalid stored DNA: %s", validation_errors(exc))
             return req, template
         if newer.profile_id == dna.profile_id and newer.version > dna.version:
+            # A server profile must never grant permissions absent on this request.
+            newer = newer.model_copy(update={
+                "allow_ai_video": dna.allow_ai_video, "allow_text_cards": dna.allow_text_cards,
+            })
             req = req.model_copy(update={"creator_dna": newer})
     return req, template
 
@@ -80,7 +83,7 @@ def _asset(
 
 
 def _overlay(decision: GeminiBeatDecision, duration: int) -> BeatOverlay | None:
-    if decision.overlay_type == OverlayType.none:
+    if decision.overlay_type == OverlayType.none or decision.overlay_position != "top":
         return None
     offset = min(decision.overlay_start_ms, duration - 1)
     return BeatOverlay(
@@ -110,28 +113,32 @@ def _dropped_words(words: list[WordToken], plan: GeminiDirectorPlan) -> set[int]
     return dropped
 
 
-def _shots(words: list[WordToken], first: int, stop: int, left: int, right: int):
-    """Balance long speech runs around 2.4s without cutting through words."""
-    if right - left > 3800:
-        while right - left > 3500:
-            remaining = right - left
-            target = left + remaining / max(2, round(remaining / 2400))
-            cuts = (i for i in range(first + 1, stop) if left < words[i].startMs <= left + 3500)
-            cut = min(cuts, key=lambda i: abs(words[i].startMs - target), default=None)
+def _shots(words, first, stop, left, right, dna, interrupts):
+    """Break on emphasis words and balance remaining speech around preset cadence."""
+    while first < stop:
+        hook = left - words[0].startMs < 3000
+        target = round(1000 * (dna.hook_cut_cadence_sec if hook else dna.target_cut_cadence_sec))
+        maximum = round(target * 1.45)
+        cuts = [i for i in range(first + 1, stop) if left < words[i].startMs <= left + maximum]
+        cut = next((i for i in cuts if words[i].startMs in interrupts), None)
+        if cut is None:
+            if right - left <= maximum:
+                break
+            ideal = left + (target if hook else (right - left) / max(2, round((right - left) / target)))
+            cut = min(cuts, key=lambda i: abs(words[i].startMs - ideal), default=None)
             if cut is None:
-                # One unusually long ASR token. Keep its audio intact and
-                # change the visual on the clock when no word boundary exists.
-                boundary = round(target)
+                boundary = round(ideal)
                 yield first, first + 1, left, boundary
                 left = boundary
-            else:
-                boundary = words[cut].startMs
-                yield first, cut, left, boundary
-                first, left = cut, boundary
+                continue
+        boundary = words[cut].startMs
+        yield first, cut, left, boundary
+        first, left = cut, boundary
     yield first, stop, left, right
 
 
-def _kept_ranges(words: list[WordToken], decisions: list[GeminiBeatDecision], dropped: set[int]):
+def _kept_ranges(words: list[WordToken], decisions: list[GeminiBeatDecision], dropped: set[int],
+                 dna: CreatorDNA, interrupts: set[int]):
     # Also catch a stale overlay or prompt attached to a *different* beat.
     # Ignore shared vocabulary ("90% of") that survives in the final take.
     def terms(text):
@@ -171,10 +178,10 @@ def _kept_ranges(words: list[WordToken], decisions: list[GeminiBeatDecision], dr
                 continue
             limit = first + 1
             while (limit < stop and limit not in dropped
-                   and words[limit].startMs - words[limit - 1].endMs <= MAX_PAUSE_MS):
+                   and words[limit].startMs - words[limit - 1].endMs <= dna.max_pause_ms):
                 limit += 1
             left, right = max(start, words[first].startMs), min(end, words[limit - 1].endMs)
-            for lo, hi, begin, finish in _shots(words, first, limit, left, right):
+            for lo, hi, begin, finish in _shots(words, first, limit, left, right, dna, interrupts):
                 if finish <= begin:
                     continue
                 raw = " ".join(w.text for w in words[lo:hi])
@@ -203,7 +210,7 @@ def _replacement(decision: GeminiBeatDecision, text: str) -> tuple[BeatSource, s
     route = decision.fallback_source
     query = " ".join(re.findall(r"[\w'-]+", text)[:10])
     if not query:
-        return BeatSource.text_card, text, text
+        return BeatSource.backdrop, text, text
     if route == BeatSource.meme_clip or re.search(
         r"\b(bro|bruh|punchline|not doing that anymore|just kidding)\b", text, re.I
     ):
@@ -212,16 +219,13 @@ def _replacement(decision: GeminiBeatDecision, text: str) -> tuple[BeatSource, s
         r"\b(imagine|fantasy|medieval|blacksmith|dragon|futuristic|surreal|magical)\b", text, re.I
     ):
         return BeatSource.ai_video, f"Cinematic faceless POV, no text. {text}", query
-    if route == BeatSource.text_card:
-        return route, text, query
     return BeatSource.stock_video, text, query
 
 
 def _cap_overlays(req: DirectRequest, beats: list[EDLBeat]) -> None:
     frequency = req.creator_dna.overlay_frequency if req.creator_dna else 0.35
     budget = max(1, round(len(beats) * min(frequency, 0.55)))
-    # Prefer decorations on footage over extra callouts on text cards.
-    for beat in sorted(beats, key=lambda b: b.source == BeatSource.text_card):
+    for beat in beats:
         if beat.overlay is not None:
             if budget:
                 budget -= 1
@@ -229,31 +233,45 @@ def _cap_overlays(req: DirectRequest, beats: list[EDLBeat]) -> None:
                 beat.overlay = None
 
 
-def _video(req: DirectRequest, plan: GeminiDirectorPlan) -> tuple[list[EDLClause], list[EDLBeat]]:
+def _video(req: DirectRequest, plan: GeminiDirectorPlan, cues: prosody.Cues) -> tuple[list[EDLClause], list[EDLBeat]]:
     # GeminiDirectorPlan has no clauses field. Only the word spans selected by
     # beats survive. Never bridge omitted words when a clause id is reused.
     clauses: list[EDLClause] = []
     beats: list[EDLBeat] = []
     words = req.words
     dropped = _dropped_words(words, plan)
+    dna = req.creator_dna or CreatorDNA()
+    interrupts = set(cues.peak_words)
+    for start, end in cues.dead_zones:
+        candidates = [w.startMs for i, w in enumerate(words) if start <= w.startMs < end and i not in dropped]
+        if candidates:
+            interrupts.add(min(candidates, key=lambda t: abs(t - (start + end) / 2)))
     used_local_ids: set[str] = set()
     used_ids = set()
     next_id = max((b.clause_id for b in plan.beats), default=0) + 1
     previous_id = None
     previous_word = -1
     cursor = 0
-    for decision, word_index, stop, start, end, elapsed in _kept_ranges(words, plan.beats, dropped):
+    for decision, word_index, stop, start, end, elapsed in _kept_ranges(words, plan.beats, dropped, dna, interrupts):
         source, clip = _asset(req, decision)
         if decision.source == BeatSource.camera_roll:
-            if not clip or decision.visual_confidence < 0.65 or clip.local_identifier in used_local_ids:
+            if not clip or decision.visual_confidence < dna.broll_confidence_threshold or clip.local_identifier in used_local_ids:
                 text = decision.cleaned_text or " ".join(w.text for w in words[word_index:stop])
-                source, prompt, query = _replacement(decision, text)
+                if req.talking_head:
+                    source, prompt, query = BeatSource.talking_head, text, text
+                else:
+                    source, prompt, query = _replacement(decision, text)
                 decision = decision.model_copy(update={"visual_prompt": prompt, "fallback_query": query})
                 clip = None
             else:
                 used_local_ids.add(clip.local_identifier)
+        if req.talking_head and (
+            source in {BeatSource.stock_video, BeatSource.backdrop}
+            or (source == BeatSource.meme_clip and (not dna.meme_density or decision.visual_confidence < 0.7))
+        ):
+            source = BeatSource.talking_head
         if (previous_id == decision.clause_id and word_index <= previous_word + 1
-                and start - cursor <= MAX_PAUSE_MS):
+                and start - cursor <= dna.max_pause_ms):
             clause = clauses[-1]
             clause.endMs = end
             suffix = " ".join(w.text for w in words[previous_word + 1:stop])
@@ -289,6 +307,11 @@ def _video(req: DirectRequest, plan: GeminiDirectorPlan) -> tuple[list[EDLClause
         r"\b(follow|subscribe|comment|share|save|link in bio)\b", clauses[-1].text, re.I
     ):
         clauses[-1].role, clauses[-1].priority = "cta", 9
+    if req.talking_head:
+        memes = [b for b in beats if b.source == BeatSource.meme_clip]
+        budget = math.ceil(len(beats) * dna.meme_density)
+        for beat in sorted(memes, key=lambda b: -b.confidence)[budget:]:
+            beat.source = BeatSource.talking_head
     return clauses, beats
 
 
@@ -308,9 +331,12 @@ def _carousel(req: DirectRequest, plan: GeminiDirectorPlan) -> list[CarouselSlid
 
 
 def _limit_ai(req: DirectRequest, items: list[EDLBeat | CarouselSlide]) -> None:
-    remaining = max(0, req.max_ai_clips) if req.allow_ai_generation else 0
+    remaining = max(0, req.max_ai_clips) if req.ai_enabled else 0
+    fallback = BeatSource.talking_head if req.talking_head else BeatSource.stock_video
     name = req.creator_dna.display_name.strip().casefold() if req.creator_dna else ""
     for item in items:
+        if item.source == BeatSource.text_card and not (req.creator_dna and req.creator_dna.allow_text_cards):
+            item.source = fallback
         if item.source != BeatSource.ai_video:
             continue
         prompt = item.visual_prompt.strip().casefold()
@@ -319,9 +345,9 @@ def _limit_ai(req: DirectRequest, items: list[EDLBeat | CarouselSlide]) -> None:
         if not prompt or (name and re.search(rf"\b{re.escape(name)}\b", prompt)) or re.search(
             r"\b(creator|presenter|narrator|selfie|lookalike|talking head)\b", prompt
         ):
-            item.source = BeatSource.text_card
+            item.source = fallback
         elif not remaining:
-            item.source = BeatSource.stock_video
+            item.source = fallback
         else:
             remaining -= 1
 
@@ -344,7 +370,7 @@ def _normalize_asset(item: dict) -> None:
         try:
             item[key] = BeatSource(normalized)
         except ValueError:
-            item[key] = BeatSource.text_card
+            item[key] = BeatSource.talking_head
     # A negative sentinel means no match. Never redirect it to candidate zero.
     index = _number(item.get("candidate_index"))
     if index is not None and index < 0:
@@ -442,25 +468,36 @@ async def direct(req: DirectRequest, client: genai.Client) -> DirectResponse:
     req, template = await _personalize(req)
     # The indices in Gemini's response refer to this exact ordered array.
     req = req.model_copy(update={"words": sorted(req.words, key=lambda w: w.startMs)})
-    plan, input_tokens, output_tokens = await _generate_plan(client, build_parts(req, template), req.words)
+    style = req.creator_dna or CreatorDNA()
+    cues = prosody.detect(req.retention_signals if req.talking_head else None, req.words, style)
+    parts = build_parts(req, template, cues)
+    plan, input_tokens, output_tokens = await _generate_plan(client, parts, req.words)
 
     if req.output_format == OutputFormat.carousel:
         clauses, beats, slides = [], [], _carousel(req, plan)
     else:
-        clauses, beats = _video(req, plan)
+        clauses, beats = _video(req, plan, cues)
         slides = []
     _limit_ai(req, [*beats, *slides])
+    if req.talking_head:
+        for beat in beats:
+            beat.overlay = None
+            beat.layout = BeatLayout.fullscreen
     _cap_overlays(req, beats)
 
     dna = req.creator_dna
     summary = await fulfill(
         beats, slides, humor=dna.humor_style if dna else None,
         input_tokens=input_tokens, output_tokens=output_tokens,
+        talking_head=req.talking_head, creator_dna=dna,
     )
-    # A failed reaction lookup may have added a fallback callout.
-    _cap_overlays(req, beats)
+    report, fade = None, 0
+    if beats:
+        report, fade = prosody.finish(beats, clauses, req.words, cues, style)
     return DirectResponse(
         output_format=req.output_format, template_id=req.template_id,
         clauses=clauses, beats=beats, carousel_slides=slides,
+        retention_report=report, loop_crossfade_ms=fade,
+        eye_anchor=req.retention_signals.eye_anchor if req.talking_head and req.retention_signals else None,
         applied_dna_version=dna.version if dna else None, fulfillment_summary=summary,
     )

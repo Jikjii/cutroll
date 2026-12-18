@@ -79,6 +79,9 @@ struct V2PreviewView: View {
     var body: some View {
         List {
             if plan.outputFormat == .video { previewSection }
+            if let report = plan.retentionReport {
+                RetentionScoreCard(report: report)
+            }
             summarySection
             if plan.outputFormat == .carousel {
                 carouselSection
@@ -164,7 +167,8 @@ struct V2PreviewView: View {
                     SummaryChip(source: .aiVideo, count: summary.aiVideoCount)
                     SummaryChip(source: .stockVideo, count: summary.stockCount)
                     SummaryChip(source: .memeClip, count: summary.memeCount)
-                    SummaryChip(source: .textCard, count: summary.cardCount)
+                    SummaryChip(source: .talkingHead, count: plan.beats.filter { $0.source == .talkingHead }.count)
+                    if summary.cardCount > 0 { SummaryChip(source: .textCard, count: summary.cardCount) }
                 }
             }
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
@@ -504,6 +508,7 @@ extension BeatSource {
         case .aiVideo: "AI B-Roll"
         case .stockVideo: "Stock"
         case .memeClip: "Meme"
+        case .backdrop: "Backdrop"
         case .textCard: "Card"
         case .talkingHead: "You"
         }
@@ -515,6 +520,7 @@ extension BeatSource {
         case .aiVideo: "sparkles"
         case .stockVideo: "film.stack"
         case .memeClip: "face.smiling"
+        case .backdrop: "rectangle.fill"
         case .textCard: "textformat"
         case .talkingHead: "person.crop.rectangle"
         }
@@ -526,6 +532,7 @@ extension BeatSource {
         case .aiVideo: .purple
         case .stockVideo: .blue
         case .memeClip: .orange
+        case .backdrop: .gray
         case .textCard: .teal
         case .talkingHead: .pink
         }

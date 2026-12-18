@@ -41,10 +41,10 @@ def test_startup_and_presets(client, database):
     assert client.get("/v2/profile/creator").status_code == 404
     presets = client.get("/v2/profile/presets").json()
     assert {p["profile_id"] for p in presets} == {
-        "founder_vlog", "deadpan_storytime", "luxury_minimal", "chaotic_commentary"
+        "tiktok_shop_ugc", "commentary_rant", "founder_vlog", "deadpan_storytime", "luxury_minimal", "chaotic_commentary"
     }
     assert all(CreatorDNA.model_validate(p) for p in presets)
-    assert len({p["avg_shot_ms"] for p in presets}) == 4
+    assert len({p["avg_shot_ms"] for p in presets}) == 6
 
 
 def test_fixture_round_trip():

@@ -344,15 +344,15 @@ final class V2IndexerAndClientTests: XCTestCase {
     // MARK: - CreatorDNAStore
 
     @MainActor
-    func testFounderStyleSurvivesFirstLaunchAndMigratesEmptyProfile() throws {
+    func testShopStyleSurvivesFirstLaunchAndMigratesEmptyProfile() throws {
         let directory = try makeTemporaryDirectory()
         let store = CreatorDNAStore(directory: directory)
         let initial = try XCTUnwrap(store.activeDNA)
         XCTAssertEqual(initial.profileId, store.profileId)
-        XCTAssertEqual(initial.displayName, "Founder Vlog")
-        XCTAssertEqual(initial.avgShotMs, 1650)
+        XCTAssertEqual(initial.displayName, "TikTok Shop / UGC")
+        XCTAssertEqual(initial.avgShotMs, 2200)
         XCTAssertEqual(initial.humorStyle, .founderDirect)
-        XCTAssertEqual(initial.overlayFrequency, 0.55)
+        XCTAssertEqual(initial.overlayFrequency, 0.2)
         let file = directory.appendingPathComponent(CreatorDNAStore.fileName)
         var legacy = try JSONDecoder().decode(CreatorDNAStore.Snapshot.self, from: Data(contentsOf: file))
         legacy.activeDNA = nil
@@ -366,7 +366,7 @@ final class V2IndexerAndClientTests: XCTestCase {
         let store = CreatorDNAStore(directory: directory)
         let profileId = store.profileId
         XCTAssertTrue(profileId.hasPrefix("creator-"))
-        XCTAssertEqual(store.activeDNA, CreatorDNA.founderVlog.reassigned(to: store.profileId))
+        XCTAssertEqual(store.activeDNA, CreatorDNA.shopUGC.reassigned(to: store.profileId))
         XCTAssertEqual(store.defaults, OneTapDefaults())
 
         store.setActiveDNA(dna(profileId, version: 3))
@@ -465,7 +465,7 @@ final class V2IndexerAndClientTests: XCTestCase {
         let directory = try makeTemporaryDirectory()
         try Data("{ not json".utf8).write(to: directory.appendingPathComponent(CreatorDNAStore.fileName))
         let store = CreatorDNAStore(directory: directory)
-        XCTAssertEqual(store.activeDNA, CreatorDNA.founderVlog.reassigned(to: store.profileId))
+        XCTAssertEqual(store.activeDNA, CreatorDNA.shopUGC.reassigned(to: store.profileId))
         XCTAssertEqual(store.defaults, OneTapDefaults())
         XCTAssertEqual(CreatorDNAStore(directory: directory).profileId, store.profileId)
     }

@@ -41,6 +41,7 @@ public enum BeatSource: String, Codable, Sendable, Equatable, CaseIterable {
     case memeClip = "meme_clip"
     case textCard = "text_card"
     case talkingHead = "talking_head"
+    case backdrop
 }
 
 public enum BeatLayout: String, Codable, Sendable, Equatable, CaseIterable {
@@ -103,7 +104,18 @@ public enum ZeitgeistKind: String, Codable, Sendable, Equatable, CaseIterable {
 // MARK: - Creator profiles and feedback
 
 public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { profileId }
+    public let id: String
+    public let name: String
+    public let maxPauseMs: Int
+    public let targetCutCadenceSec: Double
+    public let hookCutCadenceSec: Double
+    public let zoomScale: Double
+    public let zoomFrequency: Double
+    public let brollConfidenceThreshold: Double
+    public let allowAIVideo: Bool
+    public let allowTextCards: Bool
+    public let seamlessLoop: Bool
+
 
     public let profileId: String
     public let displayName: String
@@ -132,7 +144,17 @@ public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
         pacingNotes: String,
         preferredSources: [BeatSource],
         avoidTags: [String],
-        version: Int = 1
+        version: Int = 1,
+        id: String? = nil, name: String? = nil,
+        maxPauseMs: Int = 150,
+        targetCutCadenceSec: Double = 2.4,
+        hookCutCadenceSec: Double = 2,
+        zoomScale: Double = 1.12,
+        zoomFrequency: Double = 0.5,
+        brollConfidenceThreshold: Double = 0.75,
+        allowAIVideo: Bool = false,
+        allowTextCards: Bool = false,
+        seamlessLoop: Bool = true
     ) {
         self.profileId = profileId
         self.displayName = displayName
@@ -147,9 +169,30 @@ public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
         self.preferredSources = preferredSources
         self.avoidTags = avoidTags
         self.version = version
+        self.id = id ?? profileId
+        self.name = name ?? displayName
+        self.maxPauseMs = maxPauseMs
+        self.targetCutCadenceSec = targetCutCadenceSec
+        self.hookCutCadenceSec = hookCutCadenceSec
+        self.zoomScale = zoomScale
+        self.zoomFrequency = zoomFrequency
+        self.brollConfidenceThreshold = brollConfidenceThreshold
+        self.allowAIVideo = allowAIVideo
+        self.allowTextCards = allowTextCards
+        self.seamlessLoop = seamlessLoop
     }
 
     private enum CodingKeys: String, CodingKey {
+        case id, name
+        case maxPauseMs = "max_pause_ms"
+        case targetCutCadenceSec = "target_cut_cadence_sec"
+        case hookCutCadenceSec = "hook_cut_cadence_sec"
+        case zoomScale = "zoom_scale"
+        case zoomFrequency = "zoom_frequency"
+        case brollConfidenceThreshold = "broll_confidence_threshold"
+        case allowAIVideo = "allow_ai_video"
+        case allowTextCards = "allow_text_cards"
+        case seamlessLoop = "seamless_loop"
         case profileId = "profile_id"
         case displayName = "display_name"
         case avgShotMs = "avg_shot_ms"
@@ -167,18 +210,33 @@ public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        profileId = try values.decode(String.self, forKey: .profileId)
-        displayName = try values.decode(String.self, forKey: .displayName)
-        avgShotMs = try values.decode(Int.self, forKey: .avgShotMs)
-        cutEnergy = try values.decode(CutEnergy.self, forKey: .cutEnergy)
-        humorStyle = try values.decode(HumorStyle.self, forKey: .humorStyle)
-        memeDensity = try values.decode(Double.self, forKey: .memeDensity)
-        overlayFrequency = try values.decode(Double.self, forKey: .overlayFrequency)
-        captionStyle = try values.decode(CaptionStyle.self, forKey: .captionStyle)
-        visualVibe = try values.decode(String.self, forKey: .visualVibe)
-        pacingNotes = try values.decode(String.self, forKey: .pacingNotes)
-        preferredSources = try values.decode([BeatSource].self, forKey: .preferredSources)
-        avoidTags = try values.decode([String].self, forKey: .avoidTags)
+        let presetID = try values.decodeIfPresent(String.self, forKey: .id)
+        let title = try values.decodeIfPresent(String.self, forKey: .name)
+        let profileId = try values.decodeIfPresent(String.self, forKey: .profileId) ?? presetID ?? "default"
+        let displayName = try values.decodeIfPresent(String.self, forKey: .displayName) ?? title ?? "Talking Head"
+        self.profileId = profileId
+        self.displayName = displayName
+        id = presetID ?? profileId
+        name = title ?? displayName
+        avgShotMs = try values.decodeIfPresent(Int.self, forKey: .avgShotMs) ?? 2400
+        cutEnergy = try values.decodeIfPresent(CutEnergy.self, forKey: .cutEnergy) ?? .fast
+        humorStyle = try values.decodeIfPresent(HumorStyle.self, forKey: .humorStyle) ?? .none
+        memeDensity = try values.decodeIfPresent(Double.self, forKey: .memeDensity) ?? 0.2
+        overlayFrequency = try values.decodeIfPresent(Double.self, forKey: .overlayFrequency) ?? 0.2
+        captionStyle = try values.decodeIfPresent(CaptionStyle.self, forKey: .captionStyle) ?? .cleanBold
+        visualVibe = try values.decodeIfPresent(String.self, forKey: .visualVibe) ?? ""
+        pacingNotes = try values.decodeIfPresent(String.self, forKey: .pacingNotes) ?? ""
+        preferredSources = try values.decodeIfPresent([BeatSource].self, forKey: .preferredSources) ?? []
+        avoidTags = try values.decodeIfPresent([String].self, forKey: .avoidTags) ?? []
+        maxPauseMs = try values.decodeIfPresent(Int.self, forKey: .maxPauseMs) ?? 150
+        targetCutCadenceSec = try values.decodeIfPresent(Double.self, forKey: .targetCutCadenceSec) ?? 2.4
+        hookCutCadenceSec = try values.decodeIfPresent(Double.self, forKey: .hookCutCadenceSec) ?? 2
+        zoomScale = try values.decodeIfPresent(Double.self, forKey: .zoomScale) ?? 1.12
+        zoomFrequency = try values.decodeIfPresent(Double.self, forKey: .zoomFrequency) ?? 0.5
+        brollConfidenceThreshold = try values.decodeIfPresent(Double.self, forKey: .brollConfidenceThreshold) ?? 0.75
+        allowAIVideo = try values.decodeIfPresent(Bool.self, forKey: .allowAIVideo) ?? false
+        allowTextCards = try values.decodeIfPresent(Bool.self, forKey: .allowTextCards) ?? false
+        seamlessLoop = try values.decodeIfPresent(Bool.self, forKey: .seamlessLoop) ?? true
         version = try values.decodeIfPresent(Int.self, forKey: .version) ?? 1
     }
 }
@@ -496,6 +554,7 @@ public struct DirectRequest: Codable, Sendable, Equatable {
     public let creatorDNA: CreatorDNA?
     public let referenceFaceJPEGBase64: String?
     public let candidates: [CandidateClipInput]
+    public let retentionSignals: RetentionSignals?
     public let allowAIGeneration: Bool
     public let maxAIClips: Int
 
@@ -508,7 +567,8 @@ public struct DirectRequest: Codable, Sendable, Equatable {
         creatorDNA: CreatorDNA? = nil,
         referenceFaceJPEGBase64: String? = nil,
         candidates: [CandidateClipInput] = [],
-        allowAIGeneration: Bool = true,
+        retentionSignals: RetentionSignals? = nil,
+        allowAIGeneration: Bool? = nil,
         maxAIClips: Int = 3
     ) {
         self.words = words
@@ -519,7 +579,8 @@ public struct DirectRequest: Codable, Sendable, Equatable {
         self.creatorDNA = creatorDNA
         self.referenceFaceJPEGBase64 = referenceFaceJPEGBase64
         self.candidates = candidates
-        self.allowAIGeneration = allowAIGeneration
+        self.retentionSignals = retentionSignals
+        self.allowAIGeneration = allowAIGeneration ?? creatorDNA?.allowAIVideo ?? false
         self.maxAIClips = maxAIClips
     }
 
@@ -532,6 +593,7 @@ public struct DirectRequest: Codable, Sendable, Equatable {
         case creatorDNA = "creator_dna"
         case referenceFaceJPEGBase64 = "reference_face_jpeg_base64"
         case candidates
+        case retentionSignals = "retention_signals"
         case allowAIGeneration = "allow_ai_generation"
         case maxAIClips = "max_ai_clips"
     }
@@ -546,7 +608,9 @@ public struct DirectRequest: Codable, Sendable, Equatable {
         creatorDNA = try values.decodeIfPresent(CreatorDNA.self, forKey: .creatorDNA)
         referenceFaceJPEGBase64 = try values.decodeIfPresent(String.self, forKey: .referenceFaceJPEGBase64)
         candidates = try values.decodeIfPresent([CandidateClipInput].self, forKey: .candidates) ?? []
-        allowAIGeneration = try values.decodeIfPresent(Bool.self, forKey: .allowAIGeneration) ?? true
+        retentionSignals = try values.decodeIfPresent(RetentionSignals.self, forKey: .retentionSignals)
+        let enabled = creatorDNA?.allowAIVideo ?? false
+        allowAIGeneration = try values.decodeIfPresent(Bool.self, forKey: .allowAIGeneration) ?? enabled
         maxAIClips = try values.decodeIfPresent(Int.self, forKey: .maxAIClips) ?? 3
     }
 }
@@ -794,6 +858,9 @@ public struct DirectResponse: Codable, Sendable, Equatable {
     public let beats: [EDLBeat]
     public let carouselSlides: [CarouselSlide]
     public let appliedDNAVersion: Int?
+    public let retentionReport: RetentionReport?
+    public let eyeAnchor: EyeAnchor?
+    public let loopCrossfadeMs: Int
     public let fulfillmentSummary: FulfillmentSummary
 
     public init(
@@ -804,6 +871,7 @@ public struct DirectResponse: Codable, Sendable, Equatable {
         beats: [EDLBeat],
         carouselSlides: [CarouselSlide] = [],
         appliedDNAVersion: Int? = nil,
+        retentionReport: RetentionReport? = nil, eyeAnchor: EyeAnchor? = nil, loopCrossfadeMs: Int = 0,
         fulfillmentSummary: FulfillmentSummary
     ) {
         self.version = version
@@ -813,6 +881,9 @@ public struct DirectResponse: Codable, Sendable, Equatable {
         self.beats = beats
         self.carouselSlides = carouselSlides
         self.appliedDNAVersion = appliedDNAVersion
+        self.retentionReport = retentionReport
+        self.eyeAnchor = eyeAnchor
+        self.loopCrossfadeMs = loopCrossfadeMs
         self.fulfillmentSummary = fulfillmentSummary
     }
 
@@ -824,6 +895,9 @@ public struct DirectResponse: Codable, Sendable, Equatable {
         case beats
         case carouselSlides = "carousel_slides"
         case appliedDNAVersion = "applied_dna_version"
+        case retentionReport = "retention_report"
+        case eyeAnchor = "eye_anchor"
+        case loopCrossfadeMs = "loop_crossfade_ms"
         case fulfillmentSummary = "fulfillment_summary"
     }
 
@@ -836,6 +910,9 @@ public struct DirectResponse: Codable, Sendable, Equatable {
         beats = try values.decode([EDLBeat].self, forKey: .beats)
         carouselSlides = try values.decodeIfPresent([CarouselSlide].self, forKey: .carouselSlides) ?? []
         appliedDNAVersion = try values.decodeIfPresent(Int.self, forKey: .appliedDNAVersion)
+        retentionReport = try values.decodeIfPresent(RetentionReport.self, forKey: .retentionReport)
+        eyeAnchor = try values.decodeIfPresent(EyeAnchor.self, forKey: .eyeAnchor)
+        loopCrossfadeMs = try values.decodeIfPresent(Int.self, forKey: .loopCrossfadeMs) ?? 0
         fulfillmentSummary = try values.decode(FulfillmentSummary.self, forKey: .fulfillmentSummary)
     }
 }

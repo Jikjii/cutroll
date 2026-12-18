@@ -249,7 +249,7 @@ final class V2CompositorAndCarouselTests: XCTestCase {
             }
             let groups = V2OverlayLayerBuilder.captionGroups(segments, words: words, beats: beats)
             let tokens = groups.flatMap { $0.words }
-            XCTAssertEqual(tokens.map(\.text), [corrected ? "First" : "One", "3.14", "Why?", "Yes!"])
+            XCTAssertEqual(tokens.map(\.text), [corrected ? "First" : "One", "3.14", "Why", "Yes"])
             XCTAssertEqual(tokens.map(\.startMs), [10, 600, 770, 950])
             XCTAssertEqual(tokens.map(\.endMs), [300, 760, 900, 1190])
             for style in CaptionStyle.allCases {
@@ -312,7 +312,7 @@ final class V2CompositorAndCarouselTests: XCTestCase {
                     layout: .splitScreen, motion: .punchIn, sfx: .pop, visualPrompt: "Second", confidence: 1)
         ]
         let plan = DirectResponse(outputFormat: .video, clauses: [clause(1, 0, 300), clause(2, 500, 800)],
-                                  beats: beats, fulfillmentSummary: try fixture().fulfillmentSummary)
+                                  beats: beats, loopCrossfadeMs: 40, fulfillmentSummary: try fixture().fulfillmentSummary)
         let progress = OSAllocatedUnfairLock(initialState: [Double]())
         let bridge: any V2ExportBridge = V2ExportPipeline()
         let words = [WordToken(id: 0, text: "First", startMs: 10, endMs: 290),

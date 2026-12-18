@@ -26,9 +26,9 @@
   ],
   "beats": [
     {
+      "cleaned_text": "Coffee first.",
       "id": 1,
       "clause_id": 10,
-      "cleaned_text": "Coffee first.",
       "start_ms": 0,
       "end_ms": 1400,
       "source": "camera_roll",
@@ -54,9 +54,9 @@
       "rationale": "The pour lands on the first word."
     },
     {
+      "cleaned_text": "Always.",
       "id": 2,
       "clause_id": 11,
-      "cleaned_text": "Always.",
       "start_ms": 1500,
       "end_ms": 2900,
       "source": "stock_video",
@@ -105,5 +105,8 @@
     "meme_count": 0,
     "card_count": 0,
     "estimated_cost_usd": 0.03
-  }
+  },
+  "retention_report": null,
+  "eye_anchor": null,
+  "loop_crossfade_ms": 0
 }

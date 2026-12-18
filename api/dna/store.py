@@ -4,6 +4,8 @@ import os
 import sqlite3
 from pathlib import Path
 
+from api.director.models import retention_presets
+
 if "." in __package__:
     from ..schemas import CreatorDNA, ProfileFeedbackRequest
 else:
@@ -115,4 +117,5 @@ def list_starter_presets() -> list[CreatorDNA]:
             preferred_sources=["meme_clip", "talking_head", "camera_roll"],
             avoid_tags=["slow_fade"],
         ),
+        *retention_presets(),
     ]

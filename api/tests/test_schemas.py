@@ -36,7 +36,7 @@ class ContractTests(unittest.TestCase):
         )
         self.assertEqual(request.output_format, schemas.OutputFormat.video)
         self.assertEqual(request.candidates, [])
-        self.assertTrue(request.allow_ai_generation)
+        self.assertFalse(request.ai_enabled)
         self.assertEqual(request.max_ai_clips, 3)
         overlay = schemas.BeatOverlay(type="sticker")
         self.assertEqual(overlay.position, schemas.OverlayPosition.top)

@@ -232,8 +232,7 @@ enum V2OverlayLayerBuilder {
                 tokens = ExportTimeline.estimatedWords(for: segment)
             }
             let timed = tokens.enumerated().compactMap { index, token -> TimedCaptionWord? in
-                var text = clean.isEmpty ? token.text : String(clean[index])
-                while text.last == "," || text.last == "." { text.removeLast() }
+                let text = (clean.isEmpty ? token.text : String(clean[index])).trimmingCharacters(in: .punctuationCharacters)
                 let start = max(window.start, token.startMs), end = min(window.end, token.endMs)
                 guard !text.isEmpty, start < end else { return nil }
                 return TimedCaptionWord(text: text, startMs: start, endMs: end)

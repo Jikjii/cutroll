@@ -50,6 +50,7 @@ struct OneTapCaptureView: View {
                 background
                 VStack(spacing: 18) {
                     indexChip
+                    styleMenu
                     pills
                     Spacer()
                     if director.isWorking {
@@ -128,6 +129,27 @@ struct OneTapCaptureView: View {
         .accessibilityHint(library.issue ?? "Re-scan your camera roll")
     }
 
+    private var styleMenu: some View {
+        Menu {
+            ForEach(CreatorDNA.retentionPresets) { preset in
+                Button {
+                    store.selectPreset(preset)
+                } label: {
+                    if store.activeDNA?.id == preset.id {
+                        Label(preset.name, systemImage: "checkmark")
+                    } else {
+                        Text(preset.name)
+                    }
+                }
+            }
+            Divider()
+            Button("More styles", systemImage: "paintpalette") { showStyle = true }
+        } label: {
+            HUDPill(icon: "slider.horizontal.3", text: CreatorDNASheet.title(for: store.activeDNA ?? .shopUGC))
+        }
+        .disabled(busy || isRecording || director.isWorking)
+    }
+
     private var pills: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
@@ -162,10 +184,6 @@ struct OneTapCaptureView: View {
                 } label: {
                     HUDPill(icon: "rectangle.3.group", text: store.selectedTemplate?.name ?? "Auto")
                 }
-                Button { showStyle = true } label: {
-                    HUDPill(icon: "paintpalette", text: CreatorDNASheet.title(for: store.activeDNA ?? .founderVlog))
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 2)
         }
@@ -194,12 +212,12 @@ struct OneTapCaptureView: View {
         VStack(spacing: 8) {
             if mode == .talkingHeadBRoll {
                 PhotosPicker(selection: $pickedVideo, matching: .videos) {
-                    Label("Use an existing video", systemImage: "photo.on.rectangle")
+                    Label("Import Talking Head from Photos", systemImage: "photo.on.rectangle")
                         .font(.footnote.weight(.semibold))
                 }
                 .disabled(isRecording || director.isWorking)
             }
-            Text("Your recording stays on this device. The transcript and small thumbnails of matching clips go to the director.")
+            Text("Your recording stays on this device. The director receives the transcript, timing and framing signals, and reference thumbnails.")
                 .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
         .padding(.top, 6)

@@ -66,11 +66,9 @@ def test_feedback_seeds_once_and_direct_uses_learned_profile_and_template(client
     assert response.json()["applied_dna_version"] == latest["version"]
     assert "cutroll://seed/" not in response.text
     primary, decorated = response.json()["beats"]
-    assert primary["source"] == "text_card" and primary["remote_asset_url"] is None
-    # The planned decoration gets the single overlay slot ahead of a fallback.
+    assert primary["source"] == "backdrop" and primary["remote_asset_url"] is None
     assert primary["overlay"] is None
-    assert decorated["overlay"]["type"] == "callout_card"
-    assert decorated["overlay"]["asset_url"] is None
+    assert decorated["overlay"] is None
 
 
 @pytest.mark.parametrize("found", [True, False])
@@ -96,4 +94,4 @@ def test_direct_resolves_real_seed_or_falls_back(client, monkeypatch, found):
     assert requests[0].url.params["q"] == " ".join([seed["title"], *seed["tags"][:3]])
     result = response.json()["beats"][0]
     assert result["remote_asset_url"] == (url if found else None)
-    assert result["source"] == ("meme_clip" if found else "text_card")
+    assert result["source"] == ("meme_clip" if found else "backdrop")

@@ -8,7 +8,7 @@ public struct OneTapDefaults: Codable, Sendable, Equatable {
     public var templateId: String?
     public var mode: VideoMode
 
-    public init(outputFormat: OutputFormat = .video, templateId: String? = nil, mode: VideoMode = .voiceoverBRoll) {
+    public init(outputFormat: OutputFormat = .video, templateId: String? = nil, mode: VideoMode = .talkingHeadBRoll) {
         self.outputFormat = outputFormat
         self.templateId = templateId
         self.mode = mode
@@ -51,7 +51,7 @@ public final class CreatorDNAStore {
         let snapshot = Self.read(fileURL)
         let installID = snapshot?.profileId ?? "creator-\(UUID().uuidString.lowercased())"
         profileId = installID
-        activeDNA = snapshot?.activeDNA ?? CreatorDNA.founderVlog.reassigned(to: installID)
+        activeDNA = snapshot?.activeDNA ?? CreatorDNA.shopUGC.reassigned(to: installID)
         pendingPreset = snapshot?.pendingPreset ?? false
         templates = snapshot?.templates ?? []
         presets = snapshot?.presets ?? []
@@ -84,7 +84,7 @@ public final class CreatorDNAStore {
     public func setActiveDNA(_ dna: CreatorDNA?) {
         pendingPreset = false
         presetUpload = nil
-        activeDNA = (dna ?? .founderVlog).reassigned(to: profileId)
+        activeDNA = (dna ?? .shopUGC).reassigned(to: profileId)
         persist()
     }
 
@@ -162,7 +162,7 @@ public final class CreatorDNAStore {
 
     /// Restores the starter style while keeping the install identity.
     public func reset() {
-        activeDNA = CreatorDNA.founderVlog.reassigned(to: profileId)
+        activeDNA = CreatorDNA.shopUGC.reassigned(to: profileId)
         pendingPreset = false
         presetUpload = nil
         templates = []
@@ -218,7 +218,10 @@ extension CreatorDNA {
             cutEnergy: cutEnergy, humorStyle: humorStyle, memeDensity: memeDensity,
             overlayFrequency: overlayFrequency, captionStyle: captionStyle, visualVibe: visualVibe,
             pacingNotes: pacingNotes, preferredSources: preferredSources, avoidTags: avoidTags,
-            version: version
+            version: version, id: id, name: name, maxPauseMs: maxPauseMs,
+            targetCutCadenceSec: targetCutCadenceSec, hookCutCadenceSec: hookCutCadenceSec,
+            zoomScale: zoomScale, zoomFrequency: zoomFrequency, brollConfidenceThreshold: brollConfidenceThreshold,
+            allowAIVideo: allowAIVideo, allowTextCards: allowTextCards, seamlessLoop: seamlessLoop
         )
     }
 }

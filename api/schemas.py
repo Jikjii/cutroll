@@ -6,6 +6,10 @@ from typing import Annotated, Literal, Optional
 from pydantic import AfterValidator, BaseModel, Field, WithJsonSchema, model_validator
 
 
+from api.director.models import (
+    BeatSource, CaptionStyle, CreatorDNA, CutEnergy, EyeAnchor, HumorStyle, RetentionReport, RetentionSignals,
+)
+
 # These v1 types retain their camelCase keys even when nested inside v2.
 class WordToken(BaseModel):
     id: int
@@ -38,39 +42,6 @@ class EDLResponse(BaseModel):
 class OutputFormat(str, Enum):
     video = "video"
     carousel = "carousel"
-
-
-class CutEnergy(str, Enum):
-    calm = "calm"
-    balanced = "balanced"
-    fast = "fast"
-    hyper = "hyper"
-
-
-class HumorStyle(str, Enum):
-    none = "none"
-    dry_deadpan = "dry_deadpan"
-    chaotic_storytime = "chaotic_storytime"
-    founder_direct = "founder_direct"
-    luxury_minimal = "luxury_minimal"
-    meme_heavy = "meme_heavy"
-
-
-class CaptionStyle(str, Enum):
-    clean_bold = "clean_bold"
-    editorial_serif = "editorial_serif"
-    kinetic_pop = "kinetic_pop"
-    minimal_sub = "minimal_sub"
-    custom = "custom"
-
-
-class BeatSource(str, Enum):
-    camera_roll = "camera_roll"
-    ai_video = "ai_video"
-    stock_video = "stock_video"
-    meme_clip = "meme_clip"
-    text_card = "text_card"
-    talking_head = "talking_head"
 
 
 class BeatLayout(str, Enum):
@@ -128,22 +99,6 @@ class ZeitgeistKind(str, Enum):
     sound_trope = "sound_trope"
     template_trend = "template_trend"
     reaction_gif = "reaction_gif"
-
-
-class CreatorDNA(BaseModel):
-    profile_id: str
-    display_name: str
-    avg_shot_ms: int
-    cut_energy: CutEnergy
-    humor_style: HumorStyle
-    meme_density: float
-    overlay_frequency: float
-    caption_style: CaptionStyle
-    visual_vibe: str
-    pacing_notes: str
-    preferred_sources: list[BeatSource]
-    avoid_tags: list[str]
-    version: int = 1
 
 
 class AnalyzeProfileRequest(BaseModel):
@@ -235,8 +190,17 @@ class DirectRequest(BaseModel):
     creator_dna: CreatorDNA | None = None
     reference_face_jpeg_base64: str | None = None
     candidates: list[CandidateClipInput] = Field(default_factory=list)
-    allow_ai_generation: bool = True
+    retention_signals: RetentionSignals | None = None
+    allow_ai_generation: bool | None = None
     max_ai_clips: int = 3
+
+    @property
+    def ai_enabled(self) -> bool:
+        return bool(self.creator_dna and self.creator_dna.allow_ai_video and self.allow_ai_generation is not False)
+
+    @property
+    def talking_head(self) -> bool:
+        return self.mode == "talking_broll" and self.output_format == OutputFormat.video
 
 
 class BeatOverlay(BaseModel):
@@ -300,6 +264,9 @@ class DirectResponse(BaseModel):
     carousel_slides: list[CarouselSlide] = Field(default_factory=list)
     applied_dna_version: int | None = None
     fulfillment_summary: FulfillmentSummary
+    retention_report: RetentionReport | None = None
+    eye_anchor: EyeAnchor | None = None
+    loop_crossfade_ms: int = 0
 
 
 # Gemini uses nullable scalars instead of JSON Schema unions. Keep numeric
