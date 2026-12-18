@@ -6,6 +6,8 @@ import UIKit
 enum V2MediaFrames {
     static func photoAsset(_ identifier: String?) -> PHAsset? {
         guard let identifier else { return nil }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return nil }
         return PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject
     }
 
