@@ -58,8 +58,12 @@ public struct ReferenceFaceManager: Sendable {
         let count = max(1, samples)
         let totalMs = Int(duration.seconds * 1000)
         // Skip the first and last 10%: people look at the button there.
-        let times = (0..<count).map { i in
-            Int(Double(totalMs) * (0.1 + 0.8 * (Double(i) + 0.5) / Double(count)))
+        let span = Double(totalMs)
+        let slots = Double(count)
+        let times: [Int] = (0..<count).map { (i: Int) -> Int in
+            let position: Double = (Double(i) + 0.5) / slots
+            let fraction: Double = 0.1 + 0.8 * position
+            return Int(span * fraction)
         }
         let frames = await KeyframeSampling.frames(
             of: asset, atMs: times, maximumSize: CGSize(width: 720, height: 720)
