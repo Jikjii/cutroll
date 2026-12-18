@@ -1,0 +1,364 @@
+import AVFoundation
+import CoreImage
+import Photos
+import UIKit
+
+enum V2MultiTrackCompositor {
+    private typealias Window = V2TimelineMath.Window
+    private typealias Item = V2OverlayLayerBuilder.Item
+
+    private struct Clip {
+        // Keep the asset alive while its track is used for insertion.
+        let asset: AVAsset
+        let track: AVAssetTrack
+        let size: CGSize
+        let orientation: CGAffineTransform
+        let range: CMTimeRange
+
+        static func load(_ asset: AVAsset) async -> Clip? {
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let (size, orientation, range) = try? await track.load(.naturalSize, .preferredTransform, .timeRange),
+                  size.width > 0, size.height > 0, VideoExporter.ms(range.duration) > 0 else { return nil }
+            return Clip(asset: asset, track: track, size: size, orientation: orientation, range: range)
+        }
+
+        func insert(into destination: AVMutableCompositionTrack, window: Window, offset: Int,
+                    rect: CGRect, motion: CameraMotion) throws -> Placement {
+            let source = ExportTimeline.brollSourceRange(requestedStartMs: offset, windowMs: window.duration,
+                                                         assetDurationMs: VideoExporter.ms(range.duration))
+            let selection = CMTimeRange(start: range.start + VideoExporter.time(source.startMs),
+                                        duration: VideoExporter.time(source.durationMs))
+            let at = VideoExporter.time(window.start)
+            try destination.insertTimeRange(selection, of: track, at: at)
+            if source.needsStretch {
+                destination.scaleTimeRange(CMTimeRange(start: at, duration: selection.duration),
+                                           toDuration: VideoExporter.time(window.duration))
+            }
+            let ramp = V2TimelineMath.ramp(size: size, preferred: orientation, rect: rect, motion: motion)
+            return Placement(id: destination.trackID, ramp: ramp)
+        }
+    }
+
+    private struct Placement: Sendable {
+        let id: CMPersistentTrackID
+        let ramp: V2TimelineMath.Ramp
+
+        func instruction(_ range: CMTimeRange) -> AVVideoCompositionLayerInstruction {
+            let layer = AVMutableVideoCompositionLayerInstruction()
+            layer.trackID = id
+            layer.setTransformRamp(fromStart: ramp.from, toEnd: ramp.to, timeRange: range)
+            // Crop is specified in the source buffer's clean aperture, before
+            // orientation, scaling and translation into the output window.
+            layer.setCropRectangleRamp(fromStartCropRectangle: ramp.rect.applying(ramp.from.inverted()),
+                                       toEndCropRectangle: ramp.rect.applying(ramp.to.inverted()), timeRange: range)
+            return layer
+        }
+    }
+
+    private struct Scene {
+        let range: CMTimeRange
+        let placements: [Placement] // back to front
+    }
+
+    private enum Visual {
+        case clip(Clip, Int)
+        case image(UIImage)
+        case card
+    }
+
+    private static func resolve(_ window: Window, head: Clip?, files: [String: URL]) async -> Visual {
+        guard let beat = window.beat else { return .card }
+        switch beat.source {
+        case .talkingHead:
+            if let head { return .clip(head, max(0, window.sourceStart - VideoExporter.ms(head.range.start))) }
+        case .cameraRoll:
+            guard let asset = V2MediaFrames.photoAsset(beat.assetLocalIdentifier) else { return .card }
+            if asset.mediaType == .video {
+                let options = PHVideoRequestOptions()
+                options.isNetworkAccessAllowed = true
+                options.deliveryMode = .highQualityFormat
+                let video: AVAsset? = await withCheckedContinuation { continuation in
+                    PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { asset, _, _ in
+                        continuation.resume(returning: asset)
+                    }
+                }
+                if let video, let clip = await Clip.load(video) { return .clip(clip, beat.clipStartMs) }
+            } else if let image = await V2MediaFrames.photo(asset) { return .image(image) }
+        case .stockVideo, .aiVideo, .memeClip:
+            guard let key = beat.remoteAssetURL, let url = files[key] else { return .card }
+            if let image = V2MediaFrames.still(url) { return .image(image) }
+            if let clip = await Clip.load(AVURLAsset(url: url)) { return .clip(clip, beat.clipStartMs) }
+        case .textCard: break
+        }
+        return .card
+    }
+
+    private static func track(_ media: AVMediaType, in composition: AVMutableComposition) throws -> AVMutableCompositionTrack {
+        guard let track = composition.addMutableTrack(withMediaType: media, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw VideoExporterError.compositionFailed("Could not allocate \(media.rawValue) track") }
+        return track
+    }
+
+    private static func audio(_ source: AVAssetTrack, segments: [TimelineSegment], windows: [Window],
+                              in composition: AVMutableComposition, total: Int) async throws -> AVMutableAudioMix {
+        let voice = try track(.audio, in: composition)
+        let level = AVMutableAudioMixInputParameters(track: voice)
+        for segment in segments {
+            try voice.insertTimeRange(VideoExporter.range(segment.sourceStartMs, segment.sourceEndMs),
+                                      of: source, at: VideoExporter.time(segment.compStartMs))
+            let fade = min(4, segment.durationMs / 2)
+            if fade > 0 {
+                let start = segment.compStartMs, end = segment.compEndMs
+                level.setVolumeRamp(fromStartVolume: 0, toEndVolume: 1, timeRange: VideoExporter.range(start, start + fade))
+                level.setVolumeRamp(fromStartVolume: 1, toEndVolume: 0, timeRange: VideoExporter.range(end - fade, end))
+            }
+        }
+        var parameters = [level]
+        // Reuse lanes only once their previous cue has finished ringing.
+        var lanes: [(track: AVMutableCompositionTrack, end: CMTime)] = []
+        for window in windows {
+            try Task.checkCancellation()
+            guard let cue = window.beat?.sfx, let url = await V2SfxEngine.shared.url(for: cue) else { continue }
+            let asset = AVURLAsset(url: url)
+            guard let sound = try await asset.loadTracks(withMediaType: .audio).first else { continue }
+            let range = try await sound.load(.timeRange)
+            let duration = CMTimeMinimum(range.duration, VideoExporter.time(total - window.start))
+            let at = VideoExporter.time(window.start)
+            let lane: Int
+            if let free = lanes.firstIndex(where: { $0.end <= at }) {
+                lane = free
+            } else {
+                let fx = try track(.audio, in: composition)
+                lane = lanes.count
+                lanes.append((fx, .zero))
+                let gain = AVMutableAudioMixInputParameters(track: fx)
+                gain.setVolume(V2SfxEngine.mixGain, at: .zero)
+                parameters.append(gain)
+            }
+            try lanes[lane].track.insertTimeRange(CMTimeRange(start: range.start, duration: duration), of: sound, at: at)
+            lanes[lane].end = at + duration
+        }
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = parameters
+        return mix
+    }
+
+    static func export(plan: DirectResponse, voiceoverURL: URL, talkingHeadURL: URL?,
+                       dna: CreatorDNA?, words: [WordToken], files: [String: URL],
+                       progress: (@Sendable (Double) -> Void)?) async throws -> URL {
+        let voice = AVURLAsset(url: voiceoverURL)
+        guard let source = try await voice.loadTracks(withMediaType: .audio).first else {
+            throw VideoExporterError.noMediaTracks
+        }
+        let audioRange = try await source.load(.timeRange)
+        let segments = V2TimelineMath.segments(plan.clauses, durationMs: VideoExporter.ms(audioRange.end))
+        guard let total = segments.last?.compEndMs else { throw VideoExporterError.emptyPlan }
+        let windows = V2TimelineMath.windows(plan.beats, segments: segments)
+        let composition = AVMutableComposition()
+        let mix = try await audio(source, segments: segments, windows: windows, in: composition, total: total)
+        let head = await Clip.load(AVURLAsset(url: talkingHeadURL ?? voiceoverURL))
+        let base = try track(.video, in: composition)
+        let foreground = try track(.video, in: composition)
+        let art = V2Artwork(dna)
+        var blank: Clip?
+        var scenes: [Scene] = []
+        var backgrounds: [Item] = []
+        var overlays: [Item] = []
+        for (index, window) in windows.enumerated() {
+            try Task.checkCancellation()
+            let beat = window.beat
+            let layout = beat?.layout ?? .fullscreen
+            let rects = V2TimelineMath.rects(layout)
+            let visual = await resolve(window, head: head, files: files)
+            var layers: [Placement] = []
+            var fallback = beat != nil
+            if layout != .fullscreen || beat == nil, let head {
+                let offset = max(0, window.sourceStart - VideoExporter.ms(head.range.start))
+                if let placed = try? head.insert(into: base, window: window, offset: offset,
+                                                 rect: rects.primary, motion: .none) { layers.append(placed) }
+            }
+            switch visual {
+            case .clip(let clip, let offset):
+                if layers.isEmpty && layout != .fullscreen,
+                   let ambient = try? clip.insert(into: base, window: window, offset: offset,
+                                                  rect: rects.primary, motion: .slowZoomIn) {
+                    layers.append(ambient)
+                }
+                if let placed = try? clip.insert(into: foreground, window: window, offset: offset,
+                                                 rect: rects.visual, motion: beat?.motion ?? .none) {
+                    layers.append(placed)
+                    fallback = false
+                }
+            case .image(let image):
+                let rect = rects.visual
+                let bitmap = V2Artwork.renderer(rect.size).image { _ in
+                    V2Artwork.fill(image, in: CGRect(origin: .zero, size: rect.size))
+                }
+                if let cg = bitmap.cgImage {
+                    backgrounds.append(Item(name: "still", frame: rect, image: cg, start: window.start,
+                                            end: window.end, pop: false))
+                    fallback = false
+                }
+            case .card: break
+            }
+            if layers.isEmpty {
+                if blank == nil {
+                    let asset = try await BlankVideoSource.blackClip(size: V2TimelineMath.canvas.size)
+                    blank = await Clip.load(asset)
+                }
+                guard let blank else { throw VideoExporterError.compositionFailed("Missing backing video") }
+                layers.append(try blank.insert(into: base, window: window, offset: 0,
+                                               rect: V2TimelineMath.canvas, motion: .none))
+                if beat == nil { fallback = true }
+            }
+            if fallback {
+                let prompt = beat?.visualPrompt ?? ""
+                if let item = V2OverlayLayerBuilder.card(prompt.isEmpty ? window.text : prompt, window: window, art: art) {
+                    backgrounds.append(item)
+                }
+            }
+            if let overlay = beat?.overlay {
+                var image: UIImage?
+                if let key = overlay.assetURL, let url = files[key] { image = await V2MediaFrames.frame(url) }
+                if let item = V2OverlayLayerBuilder.overlay(overlay, beatStart: window.start, image: image, art: art) {
+                    overlays.append(item)
+                }
+            }
+            scenes.append(Scene(range: VideoExporter.range(window.start, window.end), placements: layers))
+            progress?(0.1 + 0.25 * Double(index + 1) / Double(windows.count))
+        }
+        let items = backgrounds + overlays + V2OverlayLayerBuilder.captions(segments, words: words, art: art)
+        let video = videoComposition(scenes, items: items)
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality)
+        else { throw VideoExporterError.cannotCreateExportSession }
+        session.timeRange = VideoExporter.range(0, total)
+        session.audioMix = mix
+        session.videoComposition = video
+        session.shouldOptimizeForNetworkUse = true
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".mp4")
+        let states = session.states(updateInterval: 0.15)
+        let monitor = Task {
+            for await state in states {
+                if case .exporting(let value) = state {
+                    progress?(0.35 + 0.64 * value.fractionCompleted)
+                }
+            }
+        }
+        do {
+            try await session.export(to: url, as: .mp4)
+        } catch {
+            monitor.cancel()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+        monitor.cancel()
+        await monitor.value
+        progress?(1)
+        return url
+    }
+
+    private static func videoComposition(_ scenes: [Scene], items: [Item]) -> AVMutableVideoComposition {
+        let result = AVMutableVideoComposition()
+        result.renderSize = V2TimelineMath.canvas.size
+        result.frameDuration = CMTime(value: 1, timescale: 30)
+        #if targetEnvironment(simulator)
+        result.customVideoCompositorClass = SimulatorCompositor.self
+        result.instructions = scenes.map { SimulatorInstruction($0, items: items) }
+        #else
+        configureDevice(result, scenes: scenes, items: items)
+        #endif
+        return result
+    }
+
+    private static func configureDevice(_ result: AVMutableVideoComposition, scenes: [Scene], items: [Item]) {
+        result.instructions = scenes.map { scene in
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = scene.range
+            instruction.layerInstructions = scene.placements.reversed().map { $0.instruction(scene.range) }
+            return instruction
+        }
+        let parent = CALayer()
+        parent.frame = V2TimelineMath.canvas
+        let video = CALayer()
+        video.frame = parent.bounds
+        parent.addSublayer(video)
+        parent.addSublayer(V2OverlayLayerBuilder.layers(items))
+        result.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: video, in: parent)
+    }
+
+    #if targetEnvironment(simulator)
+    // Headless simulators can crash inside the CA renderer (see ExportVideoCompositor).
+    // Render the same scene geometry and pre-rasterized artwork on the CPU.
+    private final class SimulatorInstruction: NSObject, AVVideoCompositionInstructionProtocol, @unchecked Sendable {
+        let timeRange: CMTimeRange
+        let enablePostProcessing = false
+        let containsTweening = true
+        let requiredSourceTrackIDs: [NSValue]?
+        let passthroughTrackID = kCMPersistentTrackID_Invalid
+        let placements: [Placement]
+        let items: [Item]
+
+        init(_ scene: Scene, items: [Item]) {
+            timeRange = scene.range
+            placements = scene.placements
+            requiredSourceTrackIDs = scene.placements.map { NSNumber(value: $0.id) }
+            self.items = items.filter { $0.start < VideoExporter.ms(scene.range.end) && $0.end > VideoExporter.ms(scene.range.start) }
+        }
+    }
+
+    private final class SimulatorCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
+        private static let formats: [String: any Sendable] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ]
+        let sourcePixelBufferAttributes: [String: any Sendable]? = SimulatorCompositor.formats
+        let requiredPixelBufferAttributesForRenderContext: [String: any Sendable] = SimulatorCompositor.formats
+        private let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+
+        func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
+
+        func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+            guard let scene = request.videoCompositionInstruction as? SimulatorInstruction,
+                  let output = request.renderContext.newPixelBuffer() else {
+                request.finish(with: VideoExporterError.compositionFailed("Simulator frame unavailable"))
+                return
+            }
+            let canvas = V2TimelineMath.canvas
+            let t = request.compositionTime
+            let fraction = CGFloat((t - scene.timeRange.start).seconds / scene.timeRange.duration.seconds)
+            func blend(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * fraction }
+            func flip(_ rect: CGRect) -> CGRect { rect.offsetBy(dx: 0, dy: canvas.height - 2 * rect.midY) }
+            var frame = CIImage(color: .black).cropped(to: canvas)
+            for placement in scene.placements {
+                guard let buffer = request.sourceFrame(byTrackID: placement.id) else { continue }
+                let a = placement.ramp.from, b = placement.ramp.to
+                let transform = CGAffineTransform(a: blend(a.a, b.a), b: blend(a.b, b.b), c: blend(a.c, b.c),
+                                                  d: blend(a.d, b.d), tx: blend(a.tx, b.tx), ty: blend(a.ty, b.ty))
+                let ci = CIImage(cvPixelBuffer: buffer)
+                let matrix = ExportFrameComposer.placementTransform(transform, sourceHeight: ci.extent.height,
+                                                                    renderHeight: canvas.height)
+                frame = ci.transformed(by: matrix).cropped(to: flip(placement.ramp.rect)).composited(over: frame)
+            }
+            let ms = VideoExporter.ms(t)
+            for item in scene.items where ms >= item.start && ms < item.end {
+                var image = CIImage(cgImage: item.image)
+                var rect = flip(item.frame)
+                if item.pop {
+                    let age = Double(ms - item.start) / 1000
+                    let attack = min(1, age / item.attack)
+                    let alpha = min(attack, (item.duration - age) / item.release)
+                    let inset = CGFloat(0.06 * pow(1 - attack, 2))
+                    rect = rect.insetBy(dx: rect.width * inset, dy: rect.height * inset)
+                    image = image.applyingFilter("CIColorMatrix", parameters: [
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(alpha))
+                    ])
+                }
+                let transform = CGAffineTransform(translationX: rect.minX, y: rect.minY)
+                    .scaledBy(x: rect.width / image.extent.width, y: rect.height / image.extent.height)
+                frame = image.transformed(by: transform).composited(over: frame)
+            }
+            context.render(frame, to: output, bounds: canvas, colorSpace: CGColorSpaceCreateDeviceRGB())
+            request.finish(withComposedVideoFrame: output)
+        }
+    }
+    #endif
+}
