@@ -7,11 +7,25 @@ from google.genai import types
 if __package__:
     from .schemas import EDLClause, EDLRequest, EDLResponse, WordToken
 else:  # Render runs uvicorn main:app from api/.
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from schemas import EDLClause, EDLRequest, EDLResponse, WordToken
+
+from api.director_router import router as director_router
 
 app = FastAPI(title="CutRoll EDL Engine")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 MODEL_NAME = os.getenv("EDL_MODEL", "gemini-3.5-flash-lite")
+
+app.state.director_client = client
+app.include_router(director_router)
+try:
+    from api.personalization_router import router as personalization_router
+    app.include_router(personalization_router)
+except ImportError:
+    pass
 
 
 SYSTEM_PROMPT = """You are a ruthless short-form video editor producing structured Edit Decision Lists (EDLs).
