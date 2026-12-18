@@ -14,6 +14,7 @@ targets:
     sources:
       - path: App
       - path: Core
+      - path: Features
       - path: UI
       # Small runtime assets that are committed (CLIP BPE merges, ...).
       - path: Resources

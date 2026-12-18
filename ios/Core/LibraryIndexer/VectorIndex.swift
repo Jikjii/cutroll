@@ -1,19 +1,53 @@
 import Foundation
 import Accelerate
 
-public struct IndexedClipMeta: Codable, Sendable {
+public struct IndexedClipMeta: Codable, Sendable, Equatable {
     public let localIdentifier: String
     public let durationMs: Int
     public let createdAt: TimeInterval
     public let aspectRatio: Float
+    /// Center keyframe. v1 caches embedded only this frame; it is kept so the
+    /// v1 `BRollMatcher` slot math keeps working.
     public let keyframeTimeMs: Int
-    // Older entries and album-only imports have not passed the camera filter.
-    var cameraVerified: Bool?
+    /// The 20% / 50% / 80% keyframes averaged into the stored vector. `nil`
+    /// marks a v1 entry (one center frame) that the next scan re-embeds.
+    public let keyframeTimesMs: [Int]?
+    /// Whether the asset carries a GPS location (a strong "really filmed" hint).
+    public let hasLocation: Bool?
+
+    public init(
+        localIdentifier: String,
+        durationMs: Int,
+        createdAt: TimeInterval,
+        aspectRatio: Float,
+        keyframeTimesMs: [Int]? = nil,
+        hasLocation: Bool? = nil,
+        keyframeTimeMs: Int? = nil
+    ) {
+        self.localIdentifier = localIdentifier
+        self.durationMs = durationMs
+        self.createdAt = createdAt
+        self.aspectRatio = aspectRatio
+        self.keyframeTimesMs = keyframeTimesMs
+        self.hasLocation = hasLocation
+        let middle = keyframeTimesMs.flatMap { $0.isEmpty ? nil : $0[$0.count / 2] }
+        self.keyframeTimeMs = keyframeTimeMs ?? middle ?? durationMs / 2
+    }
+
+    /// True when this entry was written by the v2 three-keyframe indexer.
+    public var isCurrentSchema: Bool {
+        keyframeTimesMs?.count == KeyframeSampling.fractions.count && hasLocation != nil
+    }
 }
 
 public struct ClipSearchHit: Sendable {
     public let meta: IndexedClipMeta
     public let score: Float
+
+    public init(meta: IndexedClipMeta, score: Float) {
+        self.meta = meta
+        self.score = score
+    }
 }
 
 public actor VectorIndex {
@@ -34,8 +68,15 @@ public actor VectorIndex {
 
     public var count: Int { metadata.count }
 
+    /// Entries still holding a v1 single-frame embedding.
+    public var legacyCount: Int { metadata.lazy.filter { !$0.isCurrentSchema }.count }
+
     public func contains(_ localIdentifier: String) -> Bool {
         positions[localIdentifier] != nil
+    }
+
+    public func meta(for localIdentifier: String) -> IndexedClipMeta? {
+        positions[localIdentifier].map { metadata[$0] }
     }
 
     func beginScan() throws {
@@ -43,67 +84,101 @@ public actor VectorIndex {
         try load()
     }
 
-    enum CacheStatus: Sendable {
-        case missing, needsCameraCheck, admitted
+    enum CacheStatus: Sendable, Equatable {
+        /// Not indexed yet.
+        case missing
+        /// Indexed by v1 (one center frame); re-embed with three keyframes.
+        case needsUpgrade
+        /// Current entry; reuse it.
+        case admitted
     }
 
-    func checkCache(_ id: String, requireCameraMetadata: Bool) -> CacheStatus {
+    func checkCache(_ id: String) -> CacheStatus {
         guard let position = positions[id] else { return .missing }
-        if requireCameraMetadata && metadata[position].cameraVerified != true { return .needsCameraCheck }
+        guard metadata[position].isCurrentSchema else { return .needsUpgrade }
         scanIds?.insert(id)
         return .admitted
     }
 
-    func admitVerifiedClip(_ id: String) {
-        guard let position = positions[id] else { return }
-        metadata[position].cameraVerified = true
-        scanIds?.insert(id)
-    }
-
+    /// Loads the cache from disk. A v1 cache loads as-is: its entries stay
+    /// searchable and report `.needsUpgrade` so the scanner re-embeds them in
+    /// place. Unreadable or mismatched files are discarded so a bad cache can
+    /// never block indexing.
     public func load() throws {
-        guard FileManager.default.fileExists(atPath: metaURL.path),
-              FileManager.default.fileExists(atPath: vecURL.path) else { return }
+        let files = FileManager.default
+        guard files.fileExists(atPath: metaURL.path),
+              files.fileExists(atPath: vecURL.path) else { return }
 
-        let metaData = try Data(contentsOf: metaURL)
-        let decodedMeta = try JSONDecoder().decode([IndexedClipMeta].self, from: metaData)
+        let decodedMeta: [IndexedClipMeta]
+        let rawVecs: Data
+        do {
+            decodedMeta = try JSONDecoder().decode([IndexedClipMeta].self, from: Data(contentsOf: metaURL))
+            rawVecs = try Data(contentsOf: vecURL)
+        } catch {
+            print("[INDEX] Discarding unreadable clip cache: \(error)")
+            reset()
+            try? files.removeItem(at: metaURL)
+            try? files.removeItem(at: vecURL)
+            return
+        }
 
-        let rawVecs = try Data(contentsOf: vecURL)
         let floatCount = rawVecs.count / MemoryLayout<Float>.stride
         guard floatCount == decodedMeta.count * dimension else {
-            metadata = []
-            vectors = []
-            positions = [:]
+            reset()
             return
         }
 
         var loadedVecs = [Float](repeating: 0, count: floatCount)
         _ = loadedVecs.withUnsafeMutableBytes { rawVecs.copyBytes(to: $0) }
 
-        self.metadata = decodedMeta
-        self.vectors = loadedVecs
+        // Drop duplicate identifiers a crashed v1 save could have left behind.
+        var keptMeta = [IndexedClipMeta]()
+        var keptVecs = [Float]()
+        var keptPositions = [String: Int]()
+        keptMeta.reserveCapacity(decodedMeta.count)
+        keptVecs.reserveCapacity(floatCount)
+        for (i, item) in decodedMeta.enumerated() where keptPositions[item.localIdentifier] == nil {
+            keptPositions[item.localIdentifier] = keptMeta.count
+            keptMeta.append(item)
+            keptVecs.append(contentsOf: loadedVecs[(i * dimension)..<((i + 1) * dimension)])
+        }
+        metadata = keptMeta
+        vectors = keptVecs
+        positions = keptPositions
+    }
+
+    private func reset() {
+        metadata = []
+        vectors = []
         positions = [:]
-        for (i, item) in decodedMeta.enumerated() { positions[item.localIdentifier] = i }
     }
 
     public func save() throws {
-            try FileManager.default.createDirectory(
-                at: metaURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
+        try FileManager.default.createDirectory(
+            at: metaURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
 
-            let metaData = try JSONEncoder().encode(metadata)
-            try metaData.write(to: metaURL, options: .atomic)
+        let metaData = try JSONEncoder().encode(metadata)
+        try metaData.write(to: metaURL, options: .atomic)
 
-            let rawVecs = vectors.withUnsafeBufferPointer { Data(buffer: $0) }
-            try rawVecs.write(to: vecURL, options: .atomic)
-        }
+        let rawVecs = vectors.withUnsafeBufferPointer { Data(buffer: $0) }
+        try rawVecs.write(to: vecURL, options: .atomic)
+    }
 
+    /// Inserts a clip, or replaces it in place when it is already indexed
+    /// (used to upgrade v1 entries to the three-keyframe vector).
     public func append(meta: IndexedClipMeta, embedding: [Float]) {
-        guard embedding.count == dimension, positions[meta.localIdentifier] == nil else { return }
+        guard embedding.count == dimension else { return }
         let normalized = Self.l2Normalize(embedding)
-        positions[meta.localIdentifier] = metadata.count
-        metadata.append(meta)
-        vectors.append(contentsOf: normalized)
+        if let position = positions[meta.localIdentifier] {
+            metadata[position] = meta
+            vectors.replaceSubrange((position * dimension)..<((position + 1) * dimension), with: normalized)
+        } else {
+            positions[meta.localIdentifier] = metadata.count
+            metadata.append(meta)
+            vectors.append(contentsOf: normalized)
+        }
         scanIds?.insert(meta.localIdentifier)
     }
 
@@ -114,7 +189,7 @@ public actor VectorIndex {
         excluding: Set<String> = []
     ) -> [ClipSearchHit] {
         let n = metadata.count
-        guard n > 0, query.count == dimension else { return [] }
+        guard n > 0, topK > 0, query.count == dimension else { return [] }
 
         let normQuery = Self.l2Normalize(query)
         var scores = [Float](repeating: 0, count: n)
@@ -143,7 +218,7 @@ public actor VectorIndex {
         return Array(hits.prefix(topK))
     }
 
-    private static func l2Normalize(_ v: [Float]) -> [Float] {
+    static func l2Normalize(_ v: [Float]) -> [Float] {
         var sumSq: Float = 0
         vDSP_svesq(v, 1, &sumSq, vDSP_Length(v.count))
         let norm = sqrt(sumSq)
