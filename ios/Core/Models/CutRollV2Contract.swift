@@ -224,6 +224,7 @@ public struct AnalyzeProfileResponse: Codable, Sendable, Equatable {
 public struct ProfileFeedbackRequest: Codable, Sendable, Equatable {
     public let profileId: String
     public let eventType: FeedbackEventType
+    public let currentDNA: CreatorDNA?
     public let beatId: Int?
     public let source: BeatSource?
     public let overlayType: OverlayType?
@@ -241,9 +242,11 @@ public struct ProfileFeedbackRequest: Codable, Sendable, Equatable {
         memeId: String? = nil,
         templateId: String? = nil,
         captionStyle: CaptionStyle? = nil,
-        notes: String? = nil
+        notes: String? = nil,
+        currentDNA: CreatorDNA? = nil
     ) {
         self.profileId = profileId
+        self.currentDNA = currentDNA
         self.eventType = eventType
         self.beatId = beatId
         self.source = source
@@ -257,6 +260,7 @@ public struct ProfileFeedbackRequest: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case profileId = "profile_id"
         case eventType = "event_type"
+        case currentDNA = "current_dna"
         case beatId = "beat_id"
         case source
         case overlayType = "overlay_type"

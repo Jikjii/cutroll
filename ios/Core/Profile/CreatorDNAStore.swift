@@ -23,6 +23,7 @@ public final class CreatorDNAStore {
     struct Snapshot: Codable, Equatable {
         var profileId: String
         var activeDNA: CreatorDNA?
+        var pendingPreset: Bool?
         var templates: [TemplateBlueprint]
         var presets: [CreatorDNA]
         var defaults: OneTapDefaults
@@ -40,6 +41,8 @@ public final class CreatorDNAStore {
     public private(set) var lastError: String?
 
     @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored private var pendingPreset: Bool
+    @ObservationIgnored private var presetUpload: Task<CreatorDNA, Error>?
 
     public static let fileName = "creator_profile.json"
 
@@ -48,6 +51,7 @@ public final class CreatorDNAStore {
         let snapshot = Self.read(fileURL)
         profileId = snapshot?.profileId ?? "creator-\(UUID().uuidString.lowercased())"
         activeDNA = snapshot?.activeDNA
+        pendingPreset = snapshot?.pendingPreset ?? false
         templates = snapshot?.templates ?? []
         presets = snapshot?.presets ?? []
         defaults = snapshot?.defaults ?? OneTapDefaults()
@@ -77,22 +81,56 @@ public final class CreatorDNAStore {
     /// update). Presets are re-keyed to this install's profile id so feedback
     /// learns into the creator's own profile, not the shared preset.
     public func setActiveDNA(_ dna: CreatorDNA?) {
+        pendingPreset = false
+        presetUpload = nil
         activeDNA = dna.map { $0.profileId == profileId ? $0 : $0.reassigned(to: profileId) }
         persist()
     }
 
-    /// Applies a learned DNA returned by `/v2/profile/feedback`. Ignored when
-    /// there is no active DNA, when it is for another profile or older, or when
-    /// the server learned from a different base style (it seeds unknown
-    /// profiles from its first preset, which must not replace a vibe the
-    /// creator picked locally).
+    /// Keep preset selection local and instant. Sync once before the next
+    /// server operation so older, higher-version DNA cannot override a switch.
+    func selectPreset(_ preset: CreatorDNA) {
+        activeDNA = preset.reassigned(to: profileId)
+        pendingPreset = true
+        presetUpload = nil
+        persist()
+    }
+
+    func syncPreset(using client: CutRollV2Client) async throws {
+        guard pendingPreset, let selected = activeDNA else { return }
+        let upload = presetUpload ?? Task { try await client.saveProfile(selected) }
+        presetUpload = upload
+        do {
+            let saved = try await upload.value
+            if pendingPreset, activeDNA == selected { setActiveDNA(saved) }
+        } catch {
+            if activeDNA == selected { presetUpload = nil }
+            throw error
+        }
+    }
+
+    func sendFeedback(
+        _ type: FeedbackEventType, beat: EDLBeat? = nil, source: BeatSource? = nil,
+        overlayType: OverlayType? = nil, memeId: String? = nil, templateId: String? = nil,
+        notes: String? = nil, using client: CutRollV2Client
+    ) async throws {
+        try await syncPreset(using: client)
+        guard let dna = activeDNA else { return }
+        let request = ProfileFeedbackRequest(
+            profileId: dna.profileId, eventType: type, beatId: beat?.id, source: source ?? beat?.source,
+            overlayType: overlayType ?? beat?.overlay?.type, memeId: memeId ?? beat?.overlay?.memeId,
+            templateId: templateId, captionStyle: nil, notes: notes, currentDNA: dna
+        )
+        let response = try await client.sendFeedback(request)
+        if !pendingPreset { applyServerUpdate(response.dna) }
+    }
+
+    /// Only apply feedback for the active profile in version order.
     @discardableResult
     public func applyServerUpdate(_ dna: CreatorDNA) -> Bool {
         guard let current = activeDNA,
               current.profileId == dna.profileId,
-              dna.version >= current.version,
-              current.visualVibe == dna.visualVibe,
-              current.humorStyle == dna.humorStyle else { return false }
+              dna.version >= current.version else { return false }
         setActiveDNA(dna)
         return true
     }
@@ -124,6 +162,8 @@ public final class CreatorDNAStore {
     /// Clears everything except the profile id.
     public func reset() {
         activeDNA = nil
+        pendingPreset = false
+        presetUpload = nil
         templates = []
         presets = []
         templatesFetchedAt = nil
@@ -133,7 +173,7 @@ public final class CreatorDNAStore {
 
     private func persist() {
         let snapshot = Snapshot(
-            profileId: profileId, activeDNA: activeDNA, templates: templates,
+            profileId: profileId, activeDNA: activeDNA, pendingPreset: pendingPreset, templates: templates,
             presets: presets, defaults: defaults, templatesFetchedAt: templatesFetchedAt
         )
         do {

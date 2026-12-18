@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 def media_url(value) -> str | None:
     if isinstance(value, str):
         url = urlsplit(value)
-        if url.scheme in ("https", "http") and url.hostname:
+        if url.scheme == "https" and url.hostname:
             return value
     return None
 

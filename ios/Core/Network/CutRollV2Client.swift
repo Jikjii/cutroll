@@ -46,6 +46,11 @@ public struct CutRollV2Client: Sendable {
                                    timeout: Self.analyzeTimeout))
     }
 
+    /// Replace a previously learned profile when the creator chooses a new starter.
+    public func saveProfile(_ dna: CreatorDNA) async throws -> CreatorDNA {
+        try await send(makeRequest(path: "v2/profile/\(dna.profileId)", method: "PUT", body: dna))
+    }
+
     /// `POST /v2/profile/feedback`: one silent taste signal; returns the updated DNA.
     public func sendFeedback(_ request: ProfileFeedbackRequest) async throws -> ProfileFeedbackResponse {
         try await send(makeRequest(path: "v2/profile/feedback", method: "POST", body: request))

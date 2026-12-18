@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-public actor V2ExportPipeline {
+public actor V2ExportPipeline: V2ExportBridge {
     private let words: [WordToken]
     private let cache: V2MediaCache
 
@@ -12,16 +12,19 @@ public actor V2ExportPipeline {
     }
 
     public func exportVideo(
-        plan: DirectResponse, voiceoverURL: URL, talkingHeadURL: URL? = nil,
+        plan: DirectResponse, voiceoverURL: URL?, talkingHeadURL: URL? = nil,
+        words: [WordToken] = [],
         creatorDNA: CreatorDNA? = nil, progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
+        // A talking-head take carries its own narration track.
+        guard let audioURL = voiceoverURL ?? talkingHeadURL else { throw VideoExporterError.noMediaTracks }
         progress?(0)
         let files = await cache.prefetch(plan: plan)
         try Task.checkCancellation()
         progress?(0.1)
         return try await V2MultiTrackCompositor.export(
-            plan: plan, voiceoverURL: voiceoverURL, talkingHeadURL: talkingHeadURL,
-            dna: creatorDNA, words: words, files: files, progress: progress
+            plan: plan, voiceoverURL: audioURL, talkingHeadURL: talkingHeadURL,
+            dna: creatorDNA, words: words.isEmpty ? self.words : words, files: files, progress: progress
         )
     }
 
@@ -32,12 +35,19 @@ public actor V2ExportPipeline {
         guard let aspect = TargetAspect(rawValue: targetAspect) else {
             throw VideoExporterError.compositionFailed("Expected 4:5 or 9:16")
         }
+        return try await exportCarousel(plan: plan, creatorDNA: creatorDNA, targetAspect: aspect, progress: progress)
+    }
+
+    public func exportCarousel(
+        plan: DirectResponse, creatorDNA: CreatorDNA? = nil, targetAspect: TargetAspect,
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> [URL] {
         guard !plan.carouselSlides.isEmpty else { throw VideoExporterError.emptyPlan }
         progress?(0)
         let files = await cache.prefetch(plan: plan)
         try Task.checkCancellation()
         return try await V2CarouselExporter.render(
-            plan.carouselSlides, dna: creatorDNA, aspect: aspect, files: files, progress: progress
+            plan.carouselSlides, dna: creatorDNA, aspect: targetAspect, files: files, progress: progress
         )
     }
 

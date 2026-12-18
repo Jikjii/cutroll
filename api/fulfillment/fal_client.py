@@ -9,7 +9,7 @@ import httpx
 from . import attempt, media_url
 
 TIMEOUT = 12.0
-DURATION_S = 3
+ESTIMATED_DURATION_S = 3
 
 
 def _video(data: dict) -> str | None:
@@ -23,12 +23,12 @@ def _video(data: dict) -> str | None:
 
 
 async def _generate(client: httpx.AsyncClient, key: str, prompt: str) -> str | None:
-    model = os.getenv("FAL_VIDEO_MODEL") or "fal-ai/h3-max-turbo"
+    model = os.getenv("FAL_VIDEO_MODEL") or "minimax/h3-max-turbo/text-to-video"
     headers = {"Authorization": f"Key {key}"}
     response = await client.post(
         f"https://fal.run/{model}", headers=headers, timeout=TIMEOUT,
         json={"prompt": f"Faceless POV or scenery only. No faces or likenesses. {prompt}",
-              "duration": DURATION_S, "aspect_ratio": "9:16"},
+              "aspect_ratio": "9:16", "resolution": "768P", "prompt_expansion_mode": "disabled"},
     )
     response.raise_for_status()
     data = response.json()

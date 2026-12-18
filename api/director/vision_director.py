@@ -9,25 +9,19 @@ from google import genai
 from google.genai import types
 from pydantic import ValidationError
 
+from api.dna.store import get_dna
 from api.fulfillment.waterfall import fulfill
+from api.templates.registry import get_template
 from api.schemas import (
     BeatOverlay, BeatSource, CandidateClipInput, CarouselSlide, CreatorDNA, DirectRequest, DirectResponse,
     EDLBeat, EDLClause, GeminiBeatDecision, GeminiDirectorPlan, GeminiSlideDecision,
-    OutputFormat, OverlayType, TemplateBlueprint,
+    OutputFormat, OverlayType, SfxCue, TemplateBlueprint, WordToken,
 )
 
 from . import optional_lookup
 from .prompts import MAX_STRIPS, SYSTEM_PROMPT, build_parts
 
-try:
-    from api.templates.registry import get_template
-except ImportError:
-    get_template = None
-
-try:
-    from api.dna.store import get_dna
-except ImportError:
-    get_dna = None
+MAX_PAUSE_MS = 600
 
 
 class DirectorError(Exception):
@@ -86,19 +80,10 @@ def _overlay(decision: GeminiBeatDecision, duration: int) -> BeatOverlay | None:
     )
 
 
-def _video(req: DirectRequest, plan: GeminiDirectorPlan) -> tuple[list[EDLClause], list[EDLBeat]]:
-    # GeminiDirectorPlan has no clauses field. Only the word spans selected by
-    # beats survive. Never bridge omitted words when a clause id is reused.
-    clauses: list[EDLClause] = []
-    beats: list[EDLBeat] = []
-    words = sorted(req.words, key=lambda w: w.startMs)
-    used_ids = set()
-    next_id = max((b.clause_id for b in plan.beats), default=0) + 1
-    previous_id = None
-    previous_word = -1
+def _kept_ranges(words: list[WordToken], decisions: list[GeminiBeatDecision]):
     word_index = 0
     cursor = 0
-    for decision in sorted(plan.beats, key=lambda b: b.start_ms):
+    for decision in sorted(decisions, key=lambda b: b.start_ms):
         start = max(cursor, decision.start_ms)
         end = decision.end_ms
         if end <= start:
@@ -112,12 +97,36 @@ def _video(req: DirectRequest, plan: GeminiDirectorPlan) -> tuple[list[EDLClause
             stop += 1
         if stop == word_index:
             continue
-        start, end = max(start, words[word_index].startMs), min(end, words[stop - 1].endMs)
-        if end <= start:
-            continue
+        # A single decision may cover multiple runs of speech. Keep the
+        # original clock, but advance the B-roll offset only by kept time.
+        first = word_index
+        elapsed = 0
+        for last in range(first, stop):
+            if last + 1 < stop and words[last + 1].startMs - words[last].endMs <= MAX_PAUSE_MS:
+                continue
+            left = max(start, words[first].startMs)
+            right = min(end, words[last].endMs)
+            if right > left:
+                yield decision, first, last + 1, left, right, elapsed
+                elapsed += right - left
+                cursor = right
+            first = last + 1
 
+
+def _video(req: DirectRequest, plan: GeminiDirectorPlan) -> tuple[list[EDLClause], list[EDLBeat]]:
+    # GeminiDirectorPlan has no clauses field. Only the word spans selected by
+    # beats survive. Never bridge omitted words when a clause id is reused.
+    clauses: list[EDLClause] = []
+    beats: list[EDLBeat] = []
+    words = sorted(req.words, key=lambda w: w.startMs)
+    used_ids = set()
+    next_id = max((b.clause_id for b in plan.beats), default=0) + 1
+    previous_id = None
+    previous_word = -1
+    cursor = 0
+    for decision, word_index, stop, start, end, elapsed in _kept_ranges(words, plan.beats):
         if (previous_id == decision.clause_id and word_index <= previous_word + 1
-                and start - cursor <= 500):
+                and start - cursor <= MAX_PAUSE_MS):
             clause = clauses[-1]
             clause.endMs = end
             suffix = " ".join(w.text for w in words[previous_word + 1:stop])
@@ -138,13 +147,13 @@ def _video(req: DirectRequest, plan: GeminiDirectorPlan) -> tuple[list[EDLClause
         previous_id, previous_word, cursor = decision.clause_id, stop - 1, end
         source, clip = _asset(req, decision)
         duration = end - start
-        clip_start = min(decision.clip_start_ms, max(0, clip.duration_ms - duration)) if clip else 0
+        clip_start = min(decision.clip_start_ms + elapsed, max(0, clip.duration_ms - duration)) if clip else 0
         beats.append(EDLBeat(
             id=len(beats) + 1, clause_id=clause.id, start_ms=start, end_ms=end,
             source=source, asset_local_identifier=clip.local_identifier if clip else None,
             clip_start_ms=clip_start, layout=decision.layout, motion=decision.motion,
-            sfx=decision.sfx, visual_prompt=decision.visual_prompt,
-            fallback_query=decision.fallback_query, overlay=_overlay(decision, duration),
+            sfx=SfxCue.none if elapsed else decision.sfx, visual_prompt=decision.visual_prompt,
+            fallback_query=decision.fallback_query, overlay=None if elapsed else _overlay(decision, duration),
             confidence=decision.confidence, rationale=decision.rationale,
         ))
     if not beats:

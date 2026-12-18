@@ -226,7 +226,11 @@ final class V2CompositorAndCarouselTests: XCTestCase {
         let plan = DirectResponse(outputFormat: .video, clauses: [clause(1, 0, 300), clause(2, 500, 800)],
                                   beats: beats, fulfillmentSummary: try fixture().fulfillmentSummary)
         let progress = OSAllocatedUnfairLock(initialState: [Double]())
-        let url = try await V2ExportPipeline().exportVideo(plan: plan, voiceoverURL: voice) { value in
+        let bridge: any V2ExportBridge = V2ExportPipeline()
+        let words = [WordToken(id: 0, text: "First", startMs: 10, endMs: 290),
+                     WordToken(id: 1, text: "Second", startMs: 510, endMs: 790)]
+        let url = try await bridge.exportVideo(plan: plan, voiceoverURL: voice, talkingHeadURL: nil,
+                                               words: words, creatorDNA: nil) { value in
             progress.withLock { $0.append(value) }
         }
         defer { try? FileManager.default.removeItem(at: url) }

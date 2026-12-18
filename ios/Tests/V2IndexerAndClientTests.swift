@@ -302,7 +302,7 @@ final class V2IndexerAndClientTests: XCTestCase {
         ))
         let feedback = try await client.sendFeedback(ProfileFeedbackRequest(
             profileId: "creator-17", eventType: .deletedOverlay, beatId: 3, source: .cameraRoll,
-            overlayType: .memePopup
+            overlayType: .memePopup, currentDNA: analyzed.dna
         ))
 
         XCTAssertEqual(analyzed.dna, learned)
@@ -317,6 +317,9 @@ final class V2IndexerAndClientTests: XCTestCase {
         XCTAssertEqual(feedbackJSON["event_type"] as? String, "deleted_overlay")
         XCTAssertEqual(feedbackJSON["overlay_type"] as? String, "meme_popup")
         XCTAssertEqual(feedbackJSON["beat_id"] as? Int, 3)
+        let snapshot = try XCTUnwrap(feedbackJSON["current_dna"] as? [String: Any])
+        XCTAssertEqual(snapshot["profile_id"] as? String, learned.profileId)
+        XCTAssertEqual(snapshot["version"] as? Int, learned.version)
     }
 
     func testHTTPErrorSurfacesFastAPIDetail() async throws {
@@ -384,9 +387,46 @@ final class V2IndexerAndClientTests: XCTestCase {
         XCTAssertEqual(store.activeDNA?.version, 3)
         XCTAssertFalse(store.applyServerUpdate(dna(store.profileId, vibe: "Soft shadows", version: 1)), "stale")
         XCTAssertFalse(store.applyServerUpdate(dna("someone-else", vibe: "Soft shadows", version: 9)), "foreign")
-        XCTAssertFalse(store.applyServerUpdate(dna(store.profileId, vibe: "Daylight desk", version: 9)),
-                       "server seeded a different base style")
-        XCTAssertEqual(store.activeDNA?.version, 3)
+        XCTAssertTrue(store.applyServerUpdate(dna(store.profileId, vibe: "Updated style", version: 4)))
+        XCTAssertEqual(store.activeDNA?.version, 4)
+    }
+
+    @MainActor
+    func testPresetSwitchPersistsAndReplacesOlderServerStyleOnce() async throws {
+        let directory = try makeTemporaryDirectory()
+        let store = CreatorDNAStore(directory: directory)
+        store.setActiveDNA(dna(store.profileId, version: 7))
+        store.selectPreset(dna("luxury_minimal", vibe: "Soft shadows"))
+        let restored = CreatorDNAStore(directory: directory)
+        let saved = dna(store.profileId, vibe: "Soft shadows", version: 8)
+        V2StubURLProtocol.handler = { _, _ in .init(body: try JSONEncoder().encode(saved)) }
+        let client = makeClient()
+        try await restored.syncPreset(using: client)
+        try await restored.syncPreset(using: client)
+        XCTAssertEqual(restored.activeDNA, saved)
+        XCTAssertEqual(V2StubURLProtocol.captured.count, 1)
+        let call = try XCTUnwrap(V2StubURLProtocol.captured.first)
+        XCTAssertEqual(call.request.httpMethod, "PUT")
+        XCTAssertEqual(call.request.url?.path, "/v2/profile/\(store.profileId)")
+        let sent = try JSONDecoder().decode(CreatorDNA.self, from: XCTUnwrap(call.body))
+        XCTAssertEqual(sent, store.activeDNA)
+    }
+
+    @MainActor
+    func testFeedbackSendsRekeyedDNAAndAppliesLearnedVersion() async throws {
+        let store = CreatorDNAStore(directory: try makeTemporaryDirectory())
+        store.setActiveDNA(dna("luxury_minimal", vibe: "Soft shadows"))
+        let selected = try XCTUnwrap(store.activeDNA)
+        let learned = dna(store.profileId, vibe: "Soft shadows", version: 2)
+        V2StubURLProtocol.handler = { _, _ in
+            .init(body: try JSONEncoder().encode(ProfileFeedbackResponse(dna: learned, appliedDeltaSummary: "Saved")))
+        }
+        try await store.sendFeedback(.exported, using: makeClient())
+        let call = try XCTUnwrap(V2StubURLProtocol.captured.first)
+        let request = try JSONDecoder().decode(ProfileFeedbackRequest.self, from: XCTUnwrap(call.body))
+        XCTAssertEqual(request.currentDNA, selected)
+        XCTAssertEqual(request.profileId, store.profileId)
+        XCTAssertEqual(store.activeDNA, learned)
     }
 
     @MainActor

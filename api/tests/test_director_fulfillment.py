@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from api.director import vision_director
 from api.fulfillment import fal_client, meme_client, pexels_client, waterfall
 from api.schemas import (
-    CarouselSlide, DirectRequest, DirectResponse, GeminiDirectorPlan, OutputFormat, TemplateBlueprint,
+    CarouselSlide, DirectRequest, DirectResponse, GeminiDirectorPlan, OutputFormat, TemplateBlueprint, WordToken,
 )
 from api.tests.test_schemas import fixture
 
@@ -46,7 +46,7 @@ class OfflineTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "GEMINI_API_KEY": "test-only", "GEMINI_DIRECTOR_MODEL": "", "GEMINI_MODEL": "",
             "FAL_KEY": "", "FAL_VIDEO_MODEL": "", "PEXELS_API_KEY": "",
-            "KLIPY_API_KEY": "", "GIPHY_API_KEY": "",
+            "KLIPY_API_KEY": "", "GIPHY_API_KEY": "", "ALLOW_SERVER_GIPHY": "",
         }))
         self.enterContext(patch.object(vision_director, "get_template", None))
         self.enterContext(patch.object(vision_director, "get_dna", None))
@@ -126,6 +126,25 @@ class DirectorTests(OfflineTest):
             clause = next(c for c in result.clauses if c.id == b.clause_id)
             self.assertTrue(clause.startMs <= b.start_ms < b.end_ms <= clause.endMs)
 
+    async def test_same_clause_drops_retake_and_splits_internal_silence(self):
+        self.req.words = [
+            WordToken(id=i, text=text, startMs=start, endMs=end)
+            for i, (text, start, end) in enumerate([
+                ("I", 0, 200), ("tr-", 220, 340), ("tried", 350, 620),
+                ("it", 1220, 1420), ("twice", 2021, 2300),
+            ])
+        ]
+        model = gemini(reply([
+            beat(end_ms=200), beat(start_ms=350, end_ms=2300),
+        ]))
+        result = await vision_director.direct(self.req, model)
+        ranges = [(0, 200), (350, 1420), (2021, 2300)]
+        self.assertEqual([c.text for c in result.clauses], ["I", "tried it", "twice"])
+        self.assertEqual([(c.startMs, c.endMs) for c in result.clauses], ranges)
+        self.assertEqual([(b.start_ms, b.end_ms) for b in result.beats], ranges)
+        self.assertEqual([b.clause_id for b in result.beats], [c.id for c in result.clauses])
+        self.assertEqual(len({c.id for c in result.clauses}), 3)
+
     async def test_optional_hooks_and_model_precedence(self):
         template = TemplateBlueprint(
             template_id="quick-reveal", name="Reveal", format="video", category="story",
@@ -167,7 +186,8 @@ class DirectorTests(OfflineTest):
         response.usage_metadata = None
         result = await vision_director.direct(self.req, gemini(response))
         self.assertEqual(result.beats[0].source, "text_card")
-        self.assertIsNone(result.beats[0].overlay)
+        self.assertEqual(result.beats[0].overlay.type, "callout_card")
+        self.assertIsNone(result.beats[0].overlay.asset_url)
         self.assertGreater(result.fulfillment_summary.estimated_cost_usd, 0)
 
     async def test_ai_disabled_or_capped_before_generation(self):
@@ -226,11 +246,14 @@ class ProviderTests(OfflineTest):
             os.environ["FAL_VIDEO_MODEL"] = "example/model"
             with patch("api.fulfillment.fal_client.asyncio.sleep", new_callable=AsyncMock):
                 self.assertEqual(await fal_client.generate_video(client, "pour"), url)
-        self.assertEqual(requests[0].url.path, "/fal-ai/h3-max-turbo")
+        self.assertEqual(requests[0].url.path, "/minimax/h3-max-turbo/text-to-video")
         self.assertEqual(requests[0].headers["Authorization"], "Key test-fal")
         self.assertEqual(requests[0].extensions["timeout"]["read"], 12)
         body = json.loads(requests[0].content)
-        self.assertEqual((body["duration"], body["aspect_ratio"]), (3, "9:16"))
+        self.assertEqual(body, {
+            "prompt": "Faceless POV or scenery only. No faces or likenesses. pour",
+            "aspect_ratio": "9:16", "resolution": "768P", "prompt_expansion_mode": "disabled",
+        })
         self.assertEqual(requests[1].url.path, "/example/model")
         self.assertEqual([str(r.url) for r in requests[2:]], [queue + "/status"] * 2 + [queue])
 
@@ -294,10 +317,30 @@ class ProviderTests(OfflineTest):
             self.assertFalse(requests)
             meme_client.search_zeitgeist = None
             self.assertEqual((await meme_client.search_reaction(client, "tired")).meme_id, "7")
+            self.assertIsNone(await meme_client.search_reaction(client, "tired", sticker=True))
+            self.assertTrue(all(r.url.host == "api.klipy.com" for r in requests))
+            os.environ["ALLOW_SERVER_GIPHY"] = "true"
             sticker = await meme_client.search_reaction(client, "tired", sticker=True)
             self.assertEqual(sticker.url, "https://giphy.test/yawn.gif")
         self.assertEqual(requests[-1].url.path, "/v1/stickers/search")
         self.assertEqual(requests[-1].extensions["timeout"]["read"], 4)
+
+    async def test_seed_resolves_title_and_tags_to_secure_klipy_media(self):
+        os.environ["KLIPY_API_KEY"] = "test"
+        meme_client.search_zeitgeist = Mock(return_value=[{
+            "kind": "reaction_gif", "item_id": "blink", "asset_url": "cutroll://seed/blink",
+            "title": "Slow blink", "tags": ["awkward", "reaction", "pause", "other"],
+        }])
+        requests = []
+        def handle(request):
+            requests.append(request)
+            files = {"md": {"gif": {"url": "http://bad.test/a.gif"},
+                            "mp4": {"url": "https://media.test/a.mp4"}}}
+            return httpx.Response(200, json={"data": {"data": [{"file": files}]}})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            match = await meme_client.search_reaction(client, "confused")
+        self.assertEqual(match, meme_client.Reaction("https://media.test/a.mp4", "blink"))
+        self.assertEqual(requests[0].url.params["q"], "Slow blink awkward reaction pause")
 
     async def test_parallel_beats_slides_and_camera_roll_overlay(self):
         # A sequential implementation cannot pass the barrier.

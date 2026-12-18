@@ -36,7 +36,9 @@ def apply_feedback(req: ProfileFeedbackRequest) -> ProfileFeedbackResponse:
 
     def learn(current, db):
         nonlocal summary
-        dna = current.model_copy(deep=True) if current else _default(req.profile_id)
+        base = current or req.current_dna or _default(req.profile_id)
+        # A starter may still carry its shared preset ID. Learn under the install ID.
+        dna = base.model_copy(deep=True, update={"profile_id": req.profile_id})
         dna.version += 1
         sources = dna.preferred_sources
         tag = None

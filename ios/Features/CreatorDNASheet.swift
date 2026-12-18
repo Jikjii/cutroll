@@ -65,7 +65,7 @@ struct CreatorDNASheet: View {
                     }
                     ForEach(store.presets) { preset in
                         Button {
-                            store.setActiveDNA(preset)
+                            store.selectPreset(preset)
                             dismiss()
                         } label: {
                             HStack {

@@ -161,6 +161,7 @@ class AnalyzeProfileResponse(BaseModel):
 class ProfileFeedbackRequest(BaseModel):
     profile_id: str
     event_type: FeedbackEventType
+    current_dna: CreatorDNA | None = None
     beat_id: int | None = None
     source: BeatSource | None = None
     overlay_type: OverlayType | None = None

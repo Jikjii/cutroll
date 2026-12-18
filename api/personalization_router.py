@@ -4,14 +4,14 @@ if __package__:
     from . import schemas
     from .dna.analyzer import analyze_creator_profile
     from .dna.feedback import apply_feedback
-    from .dna.store import get_dna, list_starter_presets
+    from .dna.store import get_dna, list_starter_presets, upsert_dna
     from .templates.registry import list_templates
     from .zeitgeist.index import initialize, ingest_zeitgeist_items, search_zeitgeist
 else:  # Render starts uvicorn main:app in api/.
     import schemas
     from dna.analyzer import analyze_creator_profile
     from dna.feedback import apply_feedback
-    from dna.store import get_dna, list_starter_presets
+    from dna.store import get_dna, list_starter_presets, upsert_dna
     from templates.registry import list_templates
     from zeitgeist.index import initialize, ingest_zeitgeist_items, search_zeitgeist
 
@@ -35,6 +35,13 @@ def profile(profile_id: str) -> schemas.CreatorDNA:
     if dna is None:
         raise HTTPException(404, "Creator profile not found")
     return dna
+
+
+@router.put("/v2/profile/{profile_id}")
+def save_profile(profile_id: str, dna: schemas.CreatorDNA) -> schemas.CreatorDNA:
+    if profile_id != dna.profile_id:
+        raise HTTPException(400, "Profile ID must match the request body")
+    return upsert_dna(dna)
 
 
 @router.post("/v2/profile/feedback")

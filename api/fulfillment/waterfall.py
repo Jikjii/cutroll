@@ -38,6 +38,7 @@ async def _overlay(client: httpx.AsyncClient, beat: EDLBeat, overlay: BeatOverla
     if reaction:
         overlay.asset_url, overlay.meme_id = reaction
     elif overlay.text:
+        overlay.asset_url = None
         overlay.type = OverlayType.callout_card
         overlay.meme_id = None
     else:
@@ -49,6 +50,7 @@ async def fulfill(
     humor: HumorStyle | None, input_tokens: int, output_tokens: int,
 ) -> FulfillmentSummary:
     items = [*beats, *slides]
+    meme_beats = [beat for beat in beats if beat.source == BeatSource.meme_clip]
     async with httpx.AsyncClient() as client:
         await asyncio.gather(
             *(_primary(client, item, humor) for item in items
@@ -57,12 +59,21 @@ async def fulfill(
               if beat.overlay and beat.overlay.type in {OverlayType.meme_popup, OverlayType.sticker}),
         )
 
+    # callout_card is an overlay, not a BeatSource. Preserve any planned
+    # decoration and add a text callout only after overlay lookups finish.
+    for beat in meme_beats:
+        if beat.source == BeatSource.text_card and beat.overlay is None:
+            beat.overlay = BeatOverlay(
+                type=OverlayType.callout_card, text=beat.fallback_query or beat.visual_prompt,
+                duration_ms=beat.end_ms - beat.start_ms,
+            )
+
     # Overlays decorate an existing shot and do not add a primary source.
     counts = Counter(item.source for item in items)
     # Flash-Lite estimate in USD per million tokens. Each successful fal request
     # generates a full clip even when the edit only uses part of it.
     gemini_cost = (0.30 * input_tokens + 2.50 * output_tokens) / 1_000_000
-    ai_cost = 0.04 * fal_client.DURATION_S * counts[BeatSource.ai_video]
+    ai_cost = 0.04 * fal_client.ESTIMATED_DURATION_S * counts[BeatSource.ai_video]
     return FulfillmentSummary(
         camera_roll_count=counts[BeatSource.camera_roll],
         ai_video_count=counts[BeatSource.ai_video],

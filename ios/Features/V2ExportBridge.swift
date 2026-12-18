@@ -2,13 +2,7 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-/// Seam between the 1-tap Preview screen and the v2 renderer.
-///
-/// Thread 4's `V2ExportPipeline` conforms to this and is injected where the
-/// HUD is created, e.g. `OneTapCaptureView(..., exportBridge: V2ExportPipeline())`.
-/// Until then `PlaceholderV2ExportBridge` keeps the flow safe: carousels get
-/// simple rendered cards and video export reports that the renderer is not
-/// installed instead of crashing.
+/// Exports a directed take using its original transcript and recording.
 public protocol V2ExportBridge: Sendable {
     /// Renders the directed multi-track video and returns the movie file URL.
     /// - Parameters:
@@ -18,6 +12,7 @@ public protocol V2ExportBridge: Sendable {
         plan: DirectResponse,
         voiceoverURL: URL?,
         talkingHeadURL: URL?,
+        words: [WordToken],
         creatorDNA: CreatorDNA?,
         progress: (@Sendable (Double) -> Void)?
     ) async throws -> URL
@@ -51,6 +46,7 @@ public struct PlaceholderV2ExportBridge: V2ExportBridge {
         plan: DirectResponse,
         voiceoverURL: URL?,
         talkingHeadURL: URL?,
+        words: [WordToken],
         creatorDNA: CreatorDNA?,
         progress: (@Sendable (Double) -> Void)?
     ) async throws -> URL {

@@ -155,7 +155,7 @@ struct V2PreviewView: View {
             if isVideo {
                 let movie = try await exportBridge.exportVideo(
                     plan: plan, voiceoverURL: take.voiceoverURL, talkingHeadURL: take.talkingHeadURL,
-                    creatorDNA: dna, progress: report
+                    words: take.words, creatorDNA: dna, progress: report
                 )
                 files = [movie]
             } else {

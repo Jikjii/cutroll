@@ -70,7 +70,7 @@ def _update(profile_id: str, transform, event: ProfileFeedbackRequest | None = N
             if event:
                 db.execute(
                     "INSERT INTO profile_feedback(profile_id, version, body) VALUES (?, ?, ?)",
-                    (profile_id, dna.version, event.model_dump_json()),
+                    (profile_id, dna.version, event.model_dump_json(exclude={"current_dna"})),
                 )
         return dna
     finally:

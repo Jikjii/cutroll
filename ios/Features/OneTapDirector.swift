@@ -218,6 +218,7 @@ final class OneTapDirector {
 
         stage = .directing
         detail = defaults.outputFormat == .carousel ? "Laying out slides" : "Cutting beats to your voice"
+        try await store.syncPreset(using: client)
         let request = DirectRequest(
             words: words,
             mode: mode.rawValue,
@@ -288,18 +289,12 @@ final class OneTapDirector {
         templateId: String? = nil,
         notes: String? = nil
     ) {
-        guard let dna = store.activeDNA else { return }
-        let request = ProfileFeedbackRequest(
-            profileId: dna.profileId, eventType: type, beatId: beat?.id, source: source ?? beat?.source,
-            overlayType: overlayType ?? beat?.overlay?.type, memeId: memeId ?? beat?.overlay?.memeId,
-            templateId: templateId, captionStyle: nil, notes: notes
-        )
         let client = client
         let store = store
         Task {
             do {
-                let response = try await client.sendFeedback(request)
-                store.applyServerUpdate(response.dna)
+                try await store.sendFeedback(type, beat: beat, source: source, overlayType: overlayType,
+                                             memeId: memeId, templateId: templateId, notes: notes, using: client)
             } catch {
                 print("[ONE-TAP] feedback \(type.rawValue) not delivered: \(error.localizedDescription)")
             }

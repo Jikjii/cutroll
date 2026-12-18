@@ -22,7 +22,7 @@ struct CutRollApp: App {
 
     var body: some Scene {
         WindowGroup {
-            CaptureView(library: library, encoder: encoder, index: index, pipeline: LiveMediaPipelineBridge())
+            OneTapCaptureView(library: library, encoder: encoder, index: index, exportBridge: V2ExportPipeline())
                 .tint(Color(red: 0.77, green: 0.96, blue: 0.35))
                 .preferredColorScheme(.dark)
         }
