@@ -56,6 +56,106 @@ class OfflineTest(unittest.IsolatedAsyncioTestCase):
 
 
 class DirectorTests(OfflineTest):
+    async def test_repairs_drift_and_drops_blank_beats_without_retry(self):
+        model = gemini(reply([
+            {}, None, "  ", beat(cleaned_text=" \t"), beat(visual_prompt=" "),
+            beat(start_ms="1400", end_ms=-10, source=" Camera_Roll ", clip_start_ms=-5,
+                 visual_confidence="1.2", confidence=-0.3, layout=" FULLSCREEN ",
+                 motion=" Punch_In ", sfx=" POP ", overlay_type=" CALLOUT_CARD ",
+                 overlay_start_ms=-20, overlay_duration_ms=0, overlay_position=" Top "),
+            beat(start_ms=1500, end_ms=1500, source="invented", confidence=1.2),
+        ]))
+        result = await vision_director.direct(self.req, model)
+        model.aio.models.generate_content.assert_awaited_once()
+        first, second = result.beats
+        self.assertEqual((first.start_ms, first.end_ms, first.clip_start_ms), (0, 1400, 0))
+        self.assertEqual((first.source, first.confidence), ("camera_roll", 0))
+        self.assertEqual((first.layout, first.motion, first.sfx), ("fullscreen", "punch_in", "pop"))
+        self.assertEqual((first.overlay.type, first.overlay.position), ("callout_card", "top"))
+        self.assertEqual((first.overlay.start_offset_ms, first.overlay.duration_ms), (0, 1))
+        self.assertEqual((second.start_ms, second.end_ms), (1500, 2900))
+        self.assertEqual((second.source, second.confidence), ("text_card", 1))
+
+    def test_normalizes_sources_without_selecting_unrelated_footage(self):
+        slide = fixture("direct_response")["carousel_slides"][0]
+        response = reply([
+            beat(candidate_index=-1, fallback_source=" Text_Card ", visual_confidence=-1),
+        ], [{**slide, "source": "unknown", "index": -1}])
+        plan = vision_director._parse_plan(response.text, self.req.words)
+        self.assertIsNone(plan.beats[0].candidate_index)
+        self.assertEqual(plan.beats[0].visual_confidence, 0)
+        self.assertEqual(plan.beats[0].fallback_source, "text_card")
+        self.assertEqual((plan.carousel_slides[0].source, plan.carousel_slides[0].index), ("text_card", 0))
+
+    async def test_validation_retry_includes_compact_errors_and_counts_both_attempts(self):
+        model = gemini(reply())
+        generate = model.aio.models.generate_content
+        generate.side_effect = [reply([beat(layout="PRIVATE-INPUT")]), reply([beat(confidence=2)])]
+        with self.assertLogs(vision_director.__name__, level="WARNING") as logs:
+            result = await vision_director.direct(self.req, model)
+        first, retry = (call.kwargs for call in generate.await_args_list)
+        self.assertEqual(first["config"].temperature, 0.25)
+        self.assertEqual(retry["config"].temperature, 0.0)
+        self.assertEqual(first["contents"], retry["contents"])
+        self.assertIs(retry["config"].response_schema, GeminiDirectorPlan)
+        errors = logs.records[0].args[-1]
+        self.assertEqual(set(errors[0]), {"loc", "type", "msg"})
+        self.assertEqual(errors[0]["loc"], ("beats", 0, "layout"))
+        self.assertEqual(errors[0]["type"], "enum")
+        hint = retry["config"].system_instruction.removeprefix(vision_director.SYSTEM_PROMPT)
+        self.assertIn("layout", hint)
+        self.assertIn(errors[0]["msg"], hint)
+        self.assertNotIn("private-input", (hint + logs.output[0]).lower())
+        self.assertEqual(result.beats[0].confidence, 1)
+        self.assertAlmostEqual(result.fulfillment_summary.estimated_cost_usd, 0.0056)
+
+    async def test_retries_invalid_json_once(self):
+        model = gemini(reply())
+        generate = model.aio.models.generate_content
+        generate.side_effect = [SimpleNamespace(text="{"), reply([beat()])]
+        result = await vision_director.direct(self.req, model)
+        self.assertEqual(len(result.beats), 1)
+        self.assertEqual(generate.await_count, 2)
+        config = generate.await_args.kwargs["config"]
+        self.assertEqual(config.temperature, 0.0)
+        self.assertIn("line 1", config.system_instruction)
+
+    def test_persistent_validation_failure_returns_502_after_two_attempts(self):
+        from api.main import app
+
+        model = gemini(reply([beat(start_ms="bad timestamp")]))
+        with patch.object(app.state, "director_client", model), TestClient(app) as client:
+            with self.assertLogs(vision_director.__name__, level="WARNING") as logs:
+                response = client.post("/v2/direct", json=fixture("direct_request"))
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(model.aio.models.generate_content.await_count, 2)
+        self.assertEqual(len(logs.records), 2)
+        self.assertTrue(all("start_ms" in line for line in logs.output))
+        self.assertNotIn("bad timestamp", response.text)
+
+    async def test_transport_failure_is_not_retried(self):
+        model = gemini(reply())
+        model.aio.models.generate_content.side_effect = TimeoutError
+        with self.assertRaisesRegex(vision_director.DirectorError, "timed out"):
+            await vision_director.direct(self.req, model)
+        model.aio.models.generate_content.assert_awaited_once()
+
+    def test_invalid_projected_output_is_logged_as_upstream_failure(self):
+        from api.main import app
+
+        model = gemini(reply([beat()]))
+        with (
+            patch.object(app.state, "director_client", model),
+            patch.object(vision_director, "fulfill", return_value="private invalid summary"),
+            self.assertLogs("api.director_router", level="WARNING") as logs,
+            TestClient(app) as client,
+        ):
+            response = client.post("/v2/direct", json=fixture("direct_request"))
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("fulfillment_summary", logs.output[0])
+        self.assertNotIn("private invalid summary", logs.output[0] + response.text)
+        model.aio.models.generate_content.assert_awaited_once()
+
     def test_endpoint_multimodal_and_clamps(self):
         from api.main import app
 

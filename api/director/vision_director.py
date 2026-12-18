@@ -1,7 +1,9 @@
 """Turn one flat Gemini plan into a validated, fulfilled v2 edit."""
 
 import asyncio
+import json
 import logging
+import math
 import os
 import re
 
@@ -22,10 +24,16 @@ from . import optional_lookup
 from .prompts import MAX_STRIPS, SYSTEM_PROMPT, build_parts
 
 MAX_PAUSE_MS = 500
+logger = logging.getLogger(__name__)
 
 
 class DirectorError(Exception):
     """The upstream director failed or produced no usable edit."""
+
+
+def validation_errors(exc: ValidationError) -> list[dict]:
+    """Keep field locations, types and messages without logging model inputs."""
+    return exc.errors(include_input=False, include_context=False, include_url=False)
 
 
 async def _personalize(req: DirectRequest) -> tuple[DirectRequest, TemplateBlueprint | None]:
@@ -36,7 +44,8 @@ async def _personalize(req: DirectRequest) -> tuple[DirectRequest, TemplateBluep
     )
     try:
         template = TemplateBlueprint.model_validate(template) if template is not None else None
-    except ValidationError:
+    except ValidationError as exc:
+        logger.warning("Ignoring invalid director template: %s", validation_errors(exc))
         template = None
     if template and (template.format != req.output_format or template.template_id != req.template_id):
         template = None
@@ -44,7 +53,8 @@ async def _personalize(req: DirectRequest) -> tuple[DirectRequest, TemplateBluep
     if stored and dna:
         try:
             newer = CreatorDNA.model_validate(stored)
-        except ValidationError:
+        except ValidationError as exc:
+            logger.warning("Ignoring invalid stored DNA: %s", validation_errors(exc))
             return req, template
         if newer.profile_id == dna.profile_id and newer.version > dna.version:
             req = req.model_copy(update={"creator_dna": newer})
@@ -316,26 +326,123 @@ def _limit_ai(req: DirectRequest, items: list[EDLBeat | CarouselSlide]) -> None:
             remaining -= 1
 
 
+def _number(value) -> float | None:
+    """Leave unparseable values for Pydantic to diagnose at their original field."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _normalize_asset(item: dict) -> None:
+    for key in ("source", "fallback_source"):
+        if key not in item:
+            continue
+        value = item[key]
+        normalized = value.strip().lower() if isinstance(value, str) else ""
+        try:
+            item[key] = BeatSource(normalized)
+        except ValueError:
+            item[key] = BeatSource.text_card
+    # A negative sentinel means no match. Never redirect it to candidate zero.
+    index = _number(item.get("candidate_index"))
+    if index is not None and index < 0:
+        item["candidate_index"] = None
+
+
+def _empty_beat(beat) -> bool:
+    if not isinstance(beat, dict):
+        return beat is None or (isinstance(beat, str) and not beat.strip())
+    # Null or omitted cleaned_text is supported for transcript-based edits.
+    text = beat.get("cleaned_text")
+    if text is None:
+        text = beat.get("visual_prompt")
+    return not beat or (isinstance(text, str) and not text.strip())
+
+
+def _normalize_beat(beat: dict, words: list[WordToken]) -> None:
+    _normalize_asset(beat)
+    for key in ("layout", "motion", "sfx", "overlay_type", "overlay_position"):
+        if isinstance(beat.get(key), str):
+            beat[key] = beat[key].strip().lower()
+    for key in ("visual_confidence", "confidence"):
+        if (value := _number(beat.get(key))) is not None:
+            beat[key] = min(1.0, max(0.0, value))
+    for key in ("start_ms", "end_ms", "clip_start_ms", "overlay_start_ms", "overlay_duration_ms"):
+        if (value := _number(beat.get(key))) is not None:
+            beat[key] = max(1 if key == "overlay_duration_ms" else 0, round(value))
+
+    start, end = beat.get("start_ms"), beat.get("end_ms")
+    if isinstance(start, int) and isinstance(end, int):
+        if end < start:
+            beat["start_ms"], beat["end_ms"] = end, start
+        elif end == start:
+            # Preserve a whole spoken word when the model repeats its start time.
+            beat["end_ms"] = next((w.endMs for w in words if w.startMs <= start < w.endMs), start + 1)
+
+
+def _parse_plan(text: str, words: list[WordToken]) -> GeminiDirectorPlan:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        return GeminiDirectorPlan.model_validate(data)
+
+    if isinstance(data.get("beats"), list):
+        data["beats"] = [b for b in data["beats"] if not _empty_beat(b)]
+        for beat in data["beats"]:
+            if isinstance(beat, dict):
+                _normalize_beat(beat, words)
+    if isinstance(data.get("carousel_slides"), list):
+        for slide in data["carousel_slides"]:
+            if isinstance(slide, dict):
+                _normalize_asset(slide)
+                if (index := _number(slide.get("index"))) is not None:
+                    slide["index"] = max(0, round(index))
+    return GeminiDirectorPlan.model_validate(data)
+
+
+async def _generate_plan(
+    client: genai.Client, parts: list[types.Part], words: list[WordToken],
+) -> tuple[GeminiDirectorPlan, int, int]:
+    model = os.getenv("GEMINI_DIRECTOR_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+    instruction = SYSTEM_PROMPT
+    input_tokens = output_tokens = 0
+    for attempt, temperature in enumerate((0.25, 0.0), start=1):
+        try:
+            response = await asyncio.wait_for(client.aio.models.generate_content(
+                model=model, contents=parts,
+                config=types.GenerateContentConfig(
+                    system_instruction=instruction, response_mime_type="application/json",
+                    response_schema=GeminiDirectorPlan, temperature=temperature,
+                ),
+            ), timeout=60)
+            text = response.text or ""
+            # Include billed tokens from a rejected first response as well.
+            usage = getattr(response, "usage_metadata", None)
+            input_tokens += getattr(usage, "prompt_token_count", None) or (
+                len(instruction) // 4 + sum(len(p.text) // 4 if p.text else 258 for p in parts)
+            )
+            output_tokens += getattr(usage, "candidates_token_count", None) or len(text) // 4
+            output_tokens += getattr(usage, "thoughts_token_count", None) or 0
+            return _parse_plan(text, words), input_tokens, output_tokens
+        except (ValidationError, json.JSONDecodeError) as exc:
+            errors = validation_errors(exc) if isinstance(exc, ValidationError) else str(exc)
+            logger.warning("Invalid director plan (attempt %d): %s", attempt, errors)
+            if attempt == 2:
+                raise DirectorError("Director failed to produce a valid plan") from exc
+            instruction = f"{SYSTEM_PROMPT}\nReturn corrected JSON. Previous validation errors: {str(errors)[:500]}"
+        except TimeoutError as exc:
+            raise DirectorError("Director timed out") from exc
+        except Exception as exc:
+            logger.warning("Director failed (%s)", type(exc).__name__)
+            raise DirectorError("Director failed to produce a valid plan") from exc
+
+
 async def direct(req: DirectRequest, client: genai.Client) -> DirectResponse:
     req, template = await _personalize(req)
     # The indices in Gemini's response refer to this exact ordered array.
     req = req.model_copy(update={"words": sorted(req.words, key=lambda w: w.startMs)})
-    parts = build_parts(req, template)
-    model = os.getenv("GEMINI_DIRECTOR_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
-    try:
-        response = await asyncio.wait_for(client.aio.models.generate_content(
-            model=model, contents=parts,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT, response_mime_type="application/json",
-                response_schema=GeminiDirectorPlan, temperature=0.25,
-            ),
-        ), timeout=60)
-        plan = GeminiDirectorPlan.model_validate_json(response.text)
-    except TimeoutError as exc:
-        raise DirectorError("Director timed out") from exc
-    except Exception as exc:
-        logging.getLogger(__name__).warning("Director failed (%s)", type(exc).__name__)
-        raise DirectorError("Director failed to produce a valid plan") from exc
+    plan, input_tokens, output_tokens = await _generate_plan(client, build_parts(req, template), req.words)
 
     if req.output_format == OutputFormat.carousel:
         clauses, beats, slides = [], [], _carousel(req, plan)
@@ -345,12 +452,6 @@ async def direct(req: DirectRequest, client: genai.Client) -> DirectResponse:
     _limit_ai(req, [*beats, *slides])
     _cap_overlays(req, beats)
 
-    usage = getattr(response, "usage_metadata", None)
-    input_tokens = getattr(usage, "prompt_token_count", None) or (
-        len(SYSTEM_PROMPT) // 4 + sum(len(p.text) // 4 if p.text else 258 for p in parts)
-    )
-    output_tokens = getattr(usage, "candidates_token_count", None) or len(response.text) // 4
-    output_tokens += getattr(usage, "thoughts_token_count", None) or 0
     dna = req.creator_dna
     summary = await fulfill(
         beats, slides, humor=dna.humor_style if dna else None,
