@@ -30,7 +30,7 @@ struct OneTapCaptureView: View {
         library: CameraRollIndexer,
         encoder: MobileCLIPEncoder,
         index: VectorIndex,
-        exportBridge: any V2ExportBridge = PlaceholderV2ExportBridge(),
+        exportBridge: any V2ExportBridge = V2ExportPipeline(),
         store: CreatorDNAStore? = nil,
         client: CutRollV2Client = CutRollV2Client()
     ) {
@@ -115,7 +115,8 @@ struct OneTapCaptureView: View {
             Image(systemName: library.isScanning ? "photo.stack" : "checkmark.circle.fill")
             Text(library.totalCount == 0 && !library.isScanning
                  ? "Camera roll not indexed"
-                 : "Camera roll \(library.indexedCount)/\(library.totalCount)")
+                 : library.isScanning ? "Camera roll \(library.indexedCount)/\(library.totalCount)"
+                 : "Camera roll \(library.indexedCount) clips")
                 .monospacedDigit()
         }
         .font(.caption)
@@ -162,7 +163,7 @@ struct OneTapCaptureView: View {
                     HUDPill(icon: "rectangle.3.group", text: store.selectedTemplate?.name ?? "Auto")
                 }
                 Button { showStyle = true } label: {
-                    HUDPill(icon: "paintpalette", text: store.activeDNA.map(CreatorDNASheet.title(for:)) ?? "Style")
+                    HUDPill(icon: "paintpalette", text: CreatorDNASheet.title(for: store.activeDNA ?? .founderVlog))
                 }
                 .buttonStyle(.plain)
             }

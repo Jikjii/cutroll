@@ -75,6 +75,7 @@ enum V2MultiTrackCompositor {
             guard let asset = V2MediaFrames.photoAsset(beat.assetLocalIdentifier) else { return .card }
             if asset.mediaType == .video {
                 let options = PHVideoRequestOptions()
+                options.version = .current
                 options.isNetworkAccessAllowed = true
                 options.deliveryMode = .highQualityFormat
                 let video: AVAsset? = await withCheckedContinuation { continuation in
@@ -212,7 +213,7 @@ enum V2MultiTrackCompositor {
                 if beat == nil { fallback = true }
             }
             if fallback {
-                let prompt = beat?.visualPrompt ?? ""
+                let prompt = beat?.cleanedText ?? beat?.visualPrompt ?? ""
                 if let item = V2OverlayLayerBuilder.card(prompt.isEmpty ? window.text : prompt, window: window, art: art) {
                     backgrounds.append(item)
                 }
@@ -227,7 +228,7 @@ enum V2MultiTrackCompositor {
             scenes.append(Scene(range: VideoExporter.range(window.start, window.end), placements: layers))
             progress?(0.1 + 0.25 * Double(index + 1) / Double(windows.count))
         }
-        let items = backgrounds + overlays + V2OverlayLayerBuilder.captions(segments, words: words, art: art)
+        let items = backgrounds + overlays + V2OverlayLayerBuilder.captions(segments, words: words, beats: plan.beats, art: art)
         let video = videoComposition(scenes, items: items)
         guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality)
         else { throw VideoExporterError.cannotCreateExportSession }

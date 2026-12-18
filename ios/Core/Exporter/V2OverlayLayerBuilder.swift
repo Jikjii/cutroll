@@ -210,8 +210,33 @@ enum V2OverlayLayerBuilder {
         return Item(name: "text_card", frame: rect, image: bitmap, start: window.start, end: window.end, pop: false)
     }
 
-    static func captions(_ segments: [TimelineSegment], words: [WordToken], art: V2Artwork) -> [Item] {
-        let tokens = ExportTimeline.captionWords(segments: segments, transcript: words)
+    /// Align corrected copy to each beat on the edited timeline.
+    /// Preserve ASR timings for one-to-one edits, otherwise weight by word length.
+    static func captionWords(_ segments: [TimelineSegment], words: [WordToken],
+                             beats: [EDLBeat]) -> [TimedCaptionWord] {
+        let windows = V2TimelineMath.windows(beats, segments: segments)
+        guard windows.contains(where: { $0.beat?.cleanedText != nil }) else {
+            return ExportTimeline.captionWords(segments: segments, transcript: words)
+        }
+        return windows.flatMap { window -> [TimedCaptionWord] in
+            let clean = window.beat?.cleanedText?.split(whereSeparator: { $0.isWhitespace }) ?? []
+            let text = clean.isEmpty ? (window.beat == nil ? "" : window.text) : clean.joined(separator: " ")
+            let segment = TimelineSegment(clauseId: window.beat?.clauseId ?? 0, text: text,
+                                          sourceStartMs: window.sourceStart,
+                                          sourceEndMs: window.sourceStart + window.duration,
+                                          compStartMs: window.start)
+            let raw = ExportTimeline.captionWords(segments: [segment], transcript: words)
+            guard !clean.isEmpty else { return raw }
+            guard clean.count == raw.count else { return ExportTimeline.estimatedWords(for: segment) }
+            return zip(clean, raw).map { word, timing in
+                TimedCaptionWord(text: String(word), startMs: timing.startMs, endMs: timing.endMs)
+            }
+        }
+    }
+
+    static func captions(_ segments: [TimelineSegment], words: [WordToken], beats: [EDLBeat] = [],
+                         art: V2Artwork) -> [Item] {
+        let tokens = captionWords(segments, words: words, beats: beats)
         let kinetic = art.style == .kineticPop
         let minimal = art.style == .minimalSub
         let pages = kinetic

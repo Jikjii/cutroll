@@ -1,7 +1,63 @@
 import AVKit
+import Observation
 import Photos
 import SwiftUI
 import UIKit
+
+/// Owns one temporary export. A save in progress keeps the file alive even
+/// if the user leaves the preview before Photos has finished copying it.
+final class PreviewMovie {
+    let url: URL
+    let revision: Int
+
+    init(url: URL, revision: Int) {
+        self.url = url
+        self.revision = revision
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
+@MainActor @Observable
+final class PreviewRender {
+    private(set) var movie: PreviewMovie?
+    private(set) var progress = 0.0
+    private(set) var errorMessage: String?
+    private var generation = 0
+
+    func cached(for take: DirectedTake) -> PreviewMovie? {
+        guard movie?.revision == take.revision else { return nil }
+        return movie
+    }
+
+    func render(_ take: DirectedTake, using bridge: any V2ExportBridge, dna: CreatorDNA?) async {
+        guard take.plan.outputFormat == .video, cached(for: take) == nil else { return }
+        let revision = take.revision
+        generation += 1
+        let request = generation
+        movie = nil
+        errorMessage = nil
+        progress = 0
+        do {
+            let url = try await bridge.exportVideo(
+                plan: take.plan, voiceoverURL: take.voiceoverURL, talkingHeadURL: take.talkingHeadURL,
+                words: take.words, creatorDNA: dna
+            ) { [weak self] value in
+                Task { @MainActor in
+                    guard let self, self.generation == request else { return }
+                    self.progress = max(self.progress, min(1, value))
+                }
+            }
+            let result = PreviewMovie(url: url, revision: revision)
+            guard !Task.isCancelled, revision == take.revision, generation == request else { return }
+            movie = result
+            progress = 1
+        } catch {
+            guard !Task.isCancelled, revision == take.revision, generation == request else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+}
 
 /// Preview & Export: the directed beats (or carousel slides) with 1-tap fixes.
 /// Every fix silently teaches the creator's DNA.
@@ -13,36 +69,91 @@ struct V2PreviewView: View {
     @State private var exporting = false
     @State private var progress: Double = 0
     @State private var message: String?
-    @State private var player: AVPlayer?
+    @State private var render = PreviewRender()
+    @State private var retry = 0
+    @State private var player = AVQueuePlayer()
+    @State private var looper: AVPlayerLooper?
 
     private var plan: DirectResponse { take.plan }
 
     var body: some View {
         List {
+            if plan.outputFormat == .video { previewSection }
             summarySection
-            if plan.outputFormat == .carousel, !plan.carouselSlides.isEmpty {
+            if plan.outputFormat == .carousel {
                 carouselSection
             } else {
-                if let url = take.talkingHeadURL {
-                    Section {
-                        VideoPlayer(player: player)
-                            .frame(height: 260)
-                            .listRowInsets(EdgeInsets())
-                            .onAppear { if player == nil { player = AVPlayer(url: url) } }
-                    }
-                }
                 beatsSection
             }
         }
         .navigationTitle("Preview & Export")
         .navigationBarTitleDisplayMode(.inline)
         .disabled(exporting)
-        .safeAreaInset(edge: .bottom) { exportButton }
-        .onDisappear { player?.pause() }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            exportButton.background(.regularMaterial)
+        }
+        .task(id: [take.revision, retry]) {
+            guard plan.outputFormat == .video else { return }
+            stopPlayback()
+            await render.render(take, using: exportBridge, dna: director.store.activeDNA)
+            guard !Task.isCancelled, let movie = render.cached(for: take) else { return }
+            let audio = AVAudioSession.sharedInstance()
+            do {
+                try audio.setCategory(.playback, mode: .moviePlayback)
+                try audio.setActive(true)
+            } catch {
+                message = error.localizedDescription
+            }
+            looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: movie.url))
+            player.play()
+        }
+        .onDisappear {
+            stopPlayback()
+            if plan.outputFormat == .video {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
         .cutAlert($message)
     }
 
     // MARK: - Sections
+
+    private func stopPlayback() {
+        player.pause()
+        looper?.disableLooping()
+        looper = nil
+        player.removeAllItems()
+    }
+
+    private var previewSection: some View {
+        Section {
+            Color.black
+                .aspectRatio(9.0 / 16, contentMode: .fit)
+                .overlay {
+                    if render.cached(for: take) != nil {
+                        VideoPlayer(player: player)
+                    } else if let error = render.errorMessage {
+                        VStack(spacing: 18) {
+                            Text(error).multilineTextAlignment(.center)
+                            Button("Retry preview") { retry += 1 }.buttonStyle(.bordered)
+                        }
+                        .foregroundStyle(.white).padding()
+                    } else {
+                        VStack(spacing: 12) {
+                            ProgressView(value: render.progress).tint(.white)
+                            Text("Rendering preview \(Int(render.progress * 100))%")
+                                .font(.subheadline.monospacedDigit()).foregroundStyle(.white)
+                        }
+                        .padding(28)
+                    }
+                }
+                .frame(maxWidth: 300)
+                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .frame(maxWidth: .infinity)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+        }
+    }
 
     private var summarySection: some View {
         Section {
@@ -60,8 +171,6 @@ struct V2PreviewView: View {
         } footer: {
             if let dna = director.store.activeDNA {
                 Text("Directed in your “\(CreatorDNASheet.title(for: dna))” style. Fixes below teach CutRoll your taste.")
-            } else {
-                Text("Fixes below teach CutRoll your taste. Pick a Style on the record screen to start.")
             }
         }
     }
@@ -71,7 +180,7 @@ struct V2PreviewView: View {
             ForEach(plan.beats) { beat in
                 BeatRow(
                     beat: beat,
-                    clauseText: take.clause(for: beat)?.text,
+                    transcript: take.transcript(for: beat),
                     canSwap: take.canSwap(beat),
                     hasMeme: take.hasMeme(beat),
                     swap: { swapBeat(beat) },
@@ -105,7 +214,10 @@ struct V2PreviewView: View {
             Task { await export() }
         } label: {
             HStack {
-                if exporting {
+                if exporting && plan.outputFormat == .video {
+                    ProgressView().tint(.black)
+                    Text("Saving…")
+                } else if exporting {
                     ProgressView(value: progress).progressViewStyle(.circular).tint(.black)
                     Text("Exporting… \(Int(progress * 100))%")
                 } else {
@@ -116,7 +228,7 @@ struct V2PreviewView: View {
             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
         }
         .buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black)
-        .disabled(exporting)
+        .disabled(exporting || (plan.outputFormat == .video && render.cached(for: take) == nil))
         .padding()
     }
 
@@ -151,13 +263,11 @@ struct V2PreviewView: View {
         }
         do {
             let files: [URL]
-            let isVideo = plan.outputFormat == .video || plan.carouselSlides.isEmpty
+            let isVideo = plan.outputFormat == .video
+            let movie = render.cached(for: take)
             if isVideo {
-                let movie = try await exportBridge.exportVideo(
-                    plan: plan, voiceoverURL: take.voiceoverURL, talkingHeadURL: take.talkingHeadURL,
-                    words: take.words, creatorDNA: dna, progress: report
-                )
-                files = [movie]
+                guard let movie else { return }
+                files = [movie.url]
             } else {
                 let aspect = plan.templateId
                     .flatMap { id in director.store.templates.first { $0.templateId == id }?.targetAspect } ?? .feed
@@ -165,6 +275,7 @@ struct V2PreviewView: View {
                     plan: plan, creatorDNA: dna, targetAspect: aspect, progress: report
                 )
             }
+            defer { withExtendedLifetime(movie) {} }
             try await saveToPhotos(files, isVideo: isVideo)
             // Confirms the creator kept this mix; the dominant source moves up.
             let sources = isVideo ? plan.beats.map(\.source) : plan.carouselSlides.map(\.source)
@@ -193,7 +304,7 @@ struct V2PreviewView: View {
 
 private struct BeatRow: View {
     let beat: EDLBeat
-    let clauseText: String?
+    let transcript: String
     let canSwap: Bool
     let hasMeme: Bool
     let swap: () -> Void
@@ -204,15 +315,19 @@ private struct BeatRow: View {
         HStack(alignment: .top, spacing: 12) {
             BeatThumbnail(beat: beat)
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    SourceBadge(source: beat.source)
-                    if let overlay = beat.overlay, overlay.type != .none {
-                        OverlayBadge(type: overlay.type)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        badges
+                        Spacer(minLength: 0)
+                        timestamp
                     }
-                    Spacer(minLength: 0)
-                    Text(Self.timecode(beat.startMs)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        badges
+                        timestamp
+                    }
                 }
-                Text(clauseText ?? beat.visualPrompt).font(.subheadline).lineLimit(3)
+                Text(transcript).font(.subheadline)
+                    .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                 if let text = beat.overlay?.text, !text.isEmpty {
                     Text("“\(text)”").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
@@ -232,6 +347,18 @@ private struct BeatRow: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder private var badges: some View {
+        SourceBadge(source: beat.source)
+        if let overlay = beat.overlay, overlay.type != .none {
+            OverlayBadge(type: overlay.type)
+        }
+    }
+
+    private var timestamp: some View {
+        Text(Self.timecode(beat.startMs)).font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary).fixedSize()
     }
 
     static func timecode(_ ms: Int) -> String {
@@ -280,6 +407,7 @@ private struct SummaryChip: View {
                 Text("\(count) \(source.badgeTitle)")
             }
             .font(.caption.weight(.semibold))
+            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             .padding(.vertical, 5).padding(.horizontal, 9)
             .background(source.badgeColor.opacity(0.18), in: Capsule())
             .foregroundStyle(source.badgeColor)
@@ -293,6 +421,7 @@ struct SourceBadge: View {
     var body: some View {
         Label(source.badgeTitle, systemImage: source.badgeIcon)
             .font(.caption2.weight(.bold))
+            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             .padding(.vertical, 3).padding(.horizontal, 7)
             .background(source.badgeColor.opacity(0.2), in: Capsule())
             .foregroundStyle(source.badgeColor)
@@ -305,6 +434,7 @@ private struct OverlayBadge: View {
     var body: some View {
         Label(type.badgeTitle, systemImage: "square.on.square")
             .font(.caption2.weight(.bold))
+            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             .padding(.vertical, 3).padding(.horizontal, 7)
             .background(Color.secondary.opacity(0.18), in: Capsule())
     }

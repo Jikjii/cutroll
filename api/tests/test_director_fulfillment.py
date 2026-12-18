@@ -22,13 +22,14 @@ from api.tests.test_schemas import fixture
 def beat(**changes):
     return {
         **fixture("direct_response")["beats"][0],
-        "candidate_index": 0, "overlay_type": "none", **changes,
+        "candidate_index": 0, "visual_confidence": 0.95, "cleaned_text": None,
+        "overlay_type": "none", **changes,
     }
 
 
-def reply(beats=(), slides=()):
+def reply(beats=(), slides=(), **fields):
     return SimpleNamespace(
-        text=json.dumps({"beats": beats, "carousel_slides": slides}),
+        text=json.dumps({"beats": beats, "carousel_slides": slides, **fields}),
         usage_metadata=SimpleNamespace(
             prompt_token_count=1000, candidates_token_count=900, thoughts_token_count=100,
         ),
@@ -131,19 +132,123 @@ class DirectorTests(OfflineTest):
             WordToken(id=i, text=text, startMs=start, endMs=end)
             for i, (text, start, end) in enumerate([
                 ("I", 0, 200), ("tr-", 220, 340), ("tried", 350, 620),
-                ("it", 1220, 1420), ("twice", 2021, 2300),
+                ("it", 1120, 1420), ("twice", 1921, 2300),
             ])
         ]
         model = gemini(reply([
             beat(end_ms=200), beat(start_ms=350, end_ms=2300),
         ]))
         result = await vision_director.direct(self.req, model)
-        ranges = [(0, 200), (350, 1420), (2021, 2300)]
+        ranges = [(0, 200), (350, 1420), (1921, 2300)]
         self.assertEqual([c.text for c in result.clauses], ["I", "tried it", "twice"])
         self.assertEqual([(c.startMs, c.endMs) for c in result.clauses], ranges)
         self.assertEqual([(b.start_ms, b.end_ms) for b in result.beats], ranges)
         self.assertEqual([b.clause_id for b in result.beats], [c.id for c in result.clauses])
         self.assertEqual(len({c.id for c in result.clauses}), 3)
+
+    async def test_duplicate_identifiers_demote_even_across_candidate_indices(self):
+        self.req.candidates *= 2
+        model = gemini(reply([beat(), beat(candidate_index=1, start_ms=1500, end_ms=2900,
+                                          cleaned_text="A rainy city street")]))
+        with patch.object(pexels_client, "search_video", return_value="https://stock.test/a.mp4") as stock:
+            result = await vision_director.direct(self.req, model)
+        self.assertEqual([b.source for b in result.beats], ["camera_roll", "stock_video"])
+        self.assertIsNone(result.beats[1].asset_local_identifier)
+        self.assertEqual(result.beats[1].clip_start_ms, 0)
+        self.assertEqual(stock.await_args.args[1], "A rainy city street")
+
+    async def test_weak_matches_route_to_generation_and_reactions(self):
+        self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
+        model = gemini(reply([
+            beat(visual_confidence=0.64, cleaned_text="Medieval blacksmith hammering a glowing sword"),
+            beat(visual_confidence=0, start_ms=1500, end_ms=2900, cleaned_text="12 views, bro"),
+        ]))
+        with (
+            patch.object(fal_client, "generate_video", return_value="https://fal.test/a.mp4") as fal,
+            patch.object(meme_client, "search_reaction",
+                         return_value=meme_client.Reaction("https://media.test/b.gif", "b")) as meme,
+        ):
+            result = await vision_director.direct(self.req, model)
+        self.assertEqual([b.source for b in result.beats], ["ai_video", "meme_clip"])
+        self.assertIn("blacksmith", fal.await_args.args[1])
+        self.assertIn("views", meme.await_args.args[1])
+        self.assertFalse(any(b.asset_local_identifier for b in result.beats))
+
+    async def test_dropped_ranges_strip_stale_copy_and_split_at_501ms(self):
+        text = "90% of people waste actually scratch that 90% of creators burn"
+        self.req.words = [
+            WordToken(id=i+22, text=t, startMs=i*200, endMs=i*200+200)
+            for i, t in enumerate(text.split())
+        ] + [WordToken(id=33, text="out", startMs=2701, endMs=3000)]
+        response = reply([
+            beat(end_ms=2200, cleaned_text=text, visual_prompt="people waste",
+                 overlay_type="stat_badge", overlay_text="actually scratch that"),
+            beat(start_ms=2701, end_ms=3000, overlay_type="headline_card", overlay_text="people waste"),
+        ], dropped_word_start_indices=[0, 4], dropped_word_end_indices=[3, 6])
+        result = await vision_director.direct(self.req, gemini(response))
+        self.assertEqual([c.text for c in result.clauses], ["90% of creators burn", "out"])
+        self.assertEqual([(b.start_ms, b.end_ms) for b in result.beats], [(1400, 2200), (2701, 3000)])
+        self.assertFalse(any(b.overlay for b in result.beats))
+        for deleted in ("people", "waste", "scratch"):
+            self.assertNotIn(deleted, result.model_dump_json())
+
+    async def test_explicit_restart_backstop_and_missing_visual_score(self):
+        text = "Listen 90% of people waste actually scratch that 90% of creators burn"
+        self.req.words = [
+            WordToken(id=i, text=t, startMs=i*200, endMs=i*200+200)
+            for i, t in enumerate(text.split())
+        ]
+        pick = beat(end_ms=2400, overlay_type="callout_card", overlay_text="people waste")
+        del pick["visual_confidence"]
+        result = await vision_director.direct(self.req, gemini(reply([pick])))
+        self.assertEqual([c.text for c in result.clauses], ["Listen", "90% of creators burn"])
+        self.assertEqual(result.fulfillment_summary.camera_roll_count, 0)
+        self.assertTrue(all(b.overlay is None for b in result.beats))
+
+    async def test_demotion_respects_ai_budget_and_threshold(self):
+        self.req.allow_ai_generation, self.req.max_ai_clips = True, 1
+        model = gemini(reply([
+            beat(end_ms=550, visual_confidence=0.65),
+            beat(start_ms=620, cleaned_text="A medieval forge"),
+            beat(start_ms=1500, end_ms=2900, cleaned_text="A futuristic city"),
+        ]))
+        with (
+            patch.object(fal_client, "generate_video", return_value="https://fal.test/a.mp4") as fal,
+            patch.object(pexels_client, "search_video", return_value="https://stock.test/b.mp4") as stock,
+        ):
+            result = await vision_director.direct(self.req, model)
+        self.assertEqual([b.source for b in result.beats], ["camera_roll", "ai_video", "stock_video"])
+        fal.assert_awaited_once()
+        self.assertEqual(stock.await_args.args[1], "A futuristic city")
+
+    async def test_long_shot_splits_at_words_without_repeating_copy_or_clip(self):
+        self.req.words = [WordToken(id=i, text=str(i), startMs=i*400, endMs=i*400+370) for i in range(23)]
+        copy = " ".join(f"word{i}" for i in range(23))
+        result = await vision_director.direct(self.req, gemini(reply([beat(end_ms=9200, cleaned_text=copy)])))
+        self.assertGreaterEqual(len(result.beats), 3)
+        self.assertEqual(result.fulfillment_summary.camera_roll_count, 1)
+        self.assertEqual(" ".join(b.cleaned_text for b in result.beats), copy)
+        self.assertTrue(all(1800 <= b.end_ms - b.start_ms <= 3500 for b in result.beats))
+        self.assertTrue(all(b.start_ms % 400 == 0 for b in result.beats))
+        self.assertEqual(len(result.clauses), 1)
+        self.assertEqual(result.clauses[0].endMs, 9170)
+
+    async def test_overlay_cap_applies_after_failed_meme_fulfillment(self):
+        self.req.creator_dna.overlay_frequency = 0.25
+        self.req.words = [WordToken(id=i, text=str(i), startMs=i*1600, endMs=(i+1)*1600) for i in range(8)]
+        model = gemini(reply([beat(start_ms=w.startMs, end_ms=w.endMs, source="meme_clip",
+                                  overlay_type="callout_card", overlay_text=w.text) for w in self.req.words]))
+        result = await vision_director.direct(self.req, model)
+        self.assertEqual(sum(b.overlay is not None for b in result.beats), 2)
+
+    async def test_cleaned_text_round_trip_and_legacy_payload(self):
+        model = gemini(reply([beat(cleaned_text="15-second video gets 12 views, bro")]))
+        result = await vision_director.direct(self.req, model)
+        decoded = DirectResponse.model_validate_json(result.model_dump_json())
+        self.assertEqual(decoded.beats[0].cleaned_text, "15-second video gets 12 views, bro")
+        payload = result.model_dump()
+        del payload["beats"][0]["cleaned_text"]
+        self.assertIsNone(DirectResponse.model_validate(payload).beats[0].cleaned_text)
 
     async def test_optional_hooks_and_model_precedence(self):
         template = TemplateBlueprint(

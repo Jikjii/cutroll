@@ -251,6 +251,7 @@ class BeatOverlay(BaseModel):
 
 
 class EDLBeat(BaseModel):
+    cleaned_text: str | None = None
     id: int
     clause_id: int
     start_ms: int
@@ -337,6 +338,9 @@ _CandidateIndex = Annotated[
 
 
 class GeminiBeatDecision(BaseModel):
+    cleaned_text: _OptionalText = None
+    visual_confidence: _Fraction = 0.0
+    fallback_source: BeatSource = BeatSource.stock_video
     clause_id: int
     start_ms: _Nonnegative = Field(description="Inclusive transcript time in ms, at least 0.")
     end_ms: _Nonnegative = Field(description="Exclusive transcript time after start_ms.")
@@ -377,10 +381,20 @@ class GeminiSlideDecision(BaseModel):
 
 
 class GeminiDirectorPlan(BaseModel):
+    dropped_word_start_indices: list[_Nonnegative] = Field(default_factory=list)
+    dropped_word_end_indices: list[_Nonnegative] = Field(default_factory=list)
     beats: list[GeminiBeatDecision] = Field(description="Ordered video decisions, empty for a carousel.")
     carousel_slides: list[GeminiSlideDecision] = Field(
         description="Ordered carousel decisions, empty for video."
     )
+
+
+    @model_validator(mode="after")
+    def check_drops(self):
+        starts, ends = self.dropped_word_start_indices, self.dropped_word_end_indices
+        if len(starts) != len(ends) or any(a > b for a, b in zip(starts, ends)):
+            raise ValueError("Expected paired, inclusive dropped word ranges")
+        return self
 
 
 class GeminiDNADraft(BaseModel):

@@ -355,8 +355,8 @@ public struct VideoExporter: Sendable {
 
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
-        options.deliveryMode = .highQualityFormat
         options.version = .current
+        options.deliveryMode = .highQualityFormat
 
         let box = await withCheckedContinuation { (continuation: CheckedContinuation<AssetBox, Never>) in
             PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, _ in

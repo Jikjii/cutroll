@@ -177,6 +177,28 @@ final class V2CompositorAndCarouselTests: XCTestCase {
         }
     }
 
+    func testCleanedCaptionTimingRedistributionAndRawFallback() {
+        let segments = V2TimelineMath.segments([clause(1, 500, 1500)], durationMs: 1500)
+        let words = [WordToken(id: 1, text: "152nd", startMs: 530, endMs: 800),
+                     WordToken(id: 2, text: "video", startMs: 900, endMs: 1400)]
+        func caption(_ cleaned: String?) -> [TimedCaptionWord] {
+            let beat = EDLBeat(id: 1, clauseId: 1, startMs: 500, endMs: 1500, source: .textCard,
+                               layout: .fullscreen, motion: .none, sfx: .none, visualPrompt: "Card",
+                               confidence: 1, cleanedText: cleaned)
+            return V2OverlayLayerBuilder.captionWords(segments, words: words, beats: [beat])
+        }
+        XCTAssertEqual(caption(nil).map(\.text), ["152nd", "video"])
+        XCTAssertEqual(caption("15-second video"), [
+            TimedCaptionWord(text: "15-second", startMs: 30, endMs: 300),
+            TimedCaptionWord(text: "video", startMs: 400, endMs: 900)
+        ])
+        let changed = caption("12 views, bro")
+        XCTAssertEqual(changed.map(\.text), ["12", "views,", "bro"])
+        XCTAssertEqual(changed.first?.startMs, 0)
+        XCTAssertEqual(changed.last?.endMs, 1000)
+        XCTAssertEqual(changed[0].endMs, changed[1].startMs)
+    }
+
     func testCaptionStylesRespectWordTimesAndClauseFallback() throws {
         let segments = V2TimelineMath.segments([clause(10, 500, 1100), clause(11, 1600, 2000)], durationMs: 2000)
         let words = [WordToken(id: 1, text: "Keep.", startMs: 550, endMs: 890),

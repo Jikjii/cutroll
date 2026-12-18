@@ -59,6 +59,7 @@ public actor VectorIndex {
     private var vectors: [Float] = []
     private var positions: [String: Int] = [:]
     private var scanIds: Set<String>?
+    private var pendingScanWrites = 0
 
     public init(directory: URL, dimension: Int = 512) {
         self.dimension = dimension
@@ -80,8 +81,24 @@ public actor VectorIndex {
     }
 
     func beginScan() throws {
+        pendingScanWrites = 0
         scanIds = []
         try load()
+    }
+
+    /// Search sees each append immediately. Bound the amount of work lost
+    /// if iOS suspends the app before the whole scan can finish.
+    func appendScanned(meta: IndexedClipMeta, embedding: [Float]) throws {
+        guard embedding.count == dimension else { return }
+        append(meta: meta, embedding: embedding)
+        pendingScanWrites += 1
+        if pendingScanWrites >= 15 { try flushScan() }
+    }
+
+    func flushScan() throws {
+        guard pendingScanWrites > 0 else { return }
+        try save()
+        pendingScanWrites = 0
     }
 
     enum CacheStatus: Sendable, Equatable {

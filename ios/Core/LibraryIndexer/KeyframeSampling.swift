@@ -3,6 +3,7 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
+import Photos
 import UniformTypeIdentifiers
 
 /// The v2 indexer and contact strips look at the same three moments of a clip.
@@ -27,6 +28,24 @@ public enum KeyframeSampling {
             sum = vDSP.add(sum, VectorIndex.l2Normalize(vector))
         }
         return VectorIndex.l2Normalize(vDSP.divide(sum, Float(usable.count)))
+    }
+
+    static func localOptions(_ mode: PHVideoRequestOptionsDeliveryMode) -> PHVideoRequestOptions {
+        let options = PHVideoRequestOptions()
+        options.version = .current
+        options.deliveryMode = mode
+        options.isNetworkAccessAllowed = false
+        return options
+    }
+
+    static func localVideo(_ asset: PHAsset, mode: PHVideoRequestOptionsDeliveryMode) async -> AVAsset? {
+        await withCheckedContinuation { continuation in
+            autoreleasepool {
+                _ = PHImageManager.default().requestAVAsset(forVideo: asset, options: localOptions(mode)) {
+                    video, _, _ in continuation.resume(returning: video)
+                }
+            }
+        }
     }
 
     /// Decodes frames at `timesMs`. Missing frames are skipped; the actual

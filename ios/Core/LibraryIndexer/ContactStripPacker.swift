@@ -22,12 +22,11 @@ public struct ContactStripPacker: Sendable {
     private let frameSource: FrameSource
 
     /// - Parameters:
-    ///   - maxConcurrent: Clips decoded at once. Four keeps a physical iPhone fast
-    ///     without holding too many decoders and full-size frames in memory.
+    ///   - maxConcurrent: Clips decoded at once, capped at two to limit PhotoKit handles.
     ///   - frameSource: Defaults to decoding from the Photos library.
-    public init(maxCandidates: Int = 20, maxConcurrent: Int = 4, frameSource: FrameSource? = nil) {
+    public init(maxCandidates: Int = 20, maxConcurrent: Int = 2, frameSource: FrameSource? = nil) {
         self.maxCandidates = max(0, maxCandidates)
-        self.maxConcurrent = max(1, maxConcurrent)
+        self.maxConcurrent = min(2, max(1, maxConcurrent))
         self.frameSource = frameSource ?? { candidate, times in
             await Self.photoLibraryFrames(candidate.localIdentifier, timesMs: times)
         }
@@ -37,7 +36,6 @@ public struct ContactStripPacker: Sendable {
     /// whose frames cannot be decoded (deleted, iCloud failure) are dropped.
     public func pack(_ candidates: [ShortlistCandidate]) async -> [CandidateClipInput] {
         let items = Array(candidates.prefix(maxCandidates))
-        guard !items.isEmpty else { return [] }
         let source = frameSource
         var results = [CandidateClipInput?](repeating: nil, count: items.count)
         await withTaskGroup(of: (Int, CandidateClipInput?).self) { group in
@@ -51,14 +49,18 @@ public struct ContactStripPacker: Sendable {
                 group.addTask {
                     let times = Self.keyframeTimes(for: candidate)
                     let frames = await source(candidate, times)
-                    return (position, Self.makeInput(candidate, times: times, frames: frames))
+                    return autoreleasepool {
+                        (position, Self.makeInput(candidate, times: times, frames: frames))
+                    }
                 }
             }
             for await (done, input) in group {
                 results[done] = input
             }
         }
-        return results.compactMap { $0 }
+        let packed = results.compactMap { $0 }
+        print("[V2] Shortlist: \(candidates.count) candidates -> \(packed.count) contact strips packed")
+        return packed
     }
 
     /// Builds one candidate from already-decoded frames. Exposed for tests.
@@ -90,20 +92,13 @@ public struct ContactStripPacker: Sendable {
             : KeyframeSampling.times(durationMs: candidate.durationMs)
     }
 
-    /// Default frame source: loads the asset through PhotoKit (iCloud allowed)
-    /// and decodes small frames with `AVAssetImageGenerator`.
+    /// Skip unavailable clips instead of waiting for an iCloud download.
     public static func photoLibraryFrames(_ localIdentifier: String, timesMs: [Int]) async -> [CGImage] {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject
-        else { return [] }
-        let video: AVAsset? = await withCheckedContinuation { continuation in
-            let options = PHVideoRequestOptions()
-            options.deliveryMode = .mediumQualityFormat
-            options.isNetworkAccessAllowed = true
-            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
-                continuation.resume(returning: avAsset)
-            }
+        let asset = autoreleasepool {
+            PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject
         }
-        guard let video else { return [] }
+        guard let asset, let video = await KeyframeSampling.localVideo(asset, mode: .mediumQualityFormat)
+        else { return [] }
         // Twice the panel height covers aspect-fill crops of landscape clips.
         let frames = await KeyframeSampling.frames(
             of: video, atMs: timesMs, maximumSize: CGSize(width: 640, height: 640)

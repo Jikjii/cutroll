@@ -49,14 +49,15 @@ public final class CreatorDNAStore {
     public init(directory: URL = .applicationSupportDirectory) {
         fileURL = directory.appendingPathComponent(Self.fileName)
         let snapshot = Self.read(fileURL)
-        profileId = snapshot?.profileId ?? "creator-\(UUID().uuidString.lowercased())"
-        activeDNA = snapshot?.activeDNA
+        let installID = snapshot?.profileId ?? "creator-\(UUID().uuidString.lowercased())"
+        profileId = installID
+        activeDNA = snapshot?.activeDNA ?? CreatorDNA.founderVlog.reassigned(to: installID)
         pendingPreset = snapshot?.pendingPreset ?? false
         templates = snapshot?.templates ?? []
         presets = snapshot?.presets ?? []
         defaults = snapshot?.defaults ?? OneTapDefaults()
         templatesFetchedAt = snapshot?.templatesFetchedAt
-        if snapshot == nil { persist() }
+        if snapshot?.activeDNA == nil { persist() }
     }
 
     /// Changes the remembered HUD choices and saves them.
@@ -83,7 +84,7 @@ public final class CreatorDNAStore {
     public func setActiveDNA(_ dna: CreatorDNA?) {
         pendingPreset = false
         presetUpload = nil
-        activeDNA = dna.map { $0.profileId == profileId ? $0 : $0.reassigned(to: profileId) }
+        activeDNA = (dna ?? .founderVlog).reassigned(to: profileId)
         persist()
     }
 
@@ -159,9 +160,9 @@ public final class CreatorDNAStore {
         return now.timeIntervalSince(templatesFetchedAt) > maxAge
     }
 
-    /// Clears everything except the profile id.
+    /// Restores the starter style while keeping the install identity.
     public func reset() {
-        activeDNA = nil
+        activeDNA = CreatorDNA.founderVlog.reassigned(to: profileId)
         pendingPreset = false
         presetUpload = nil
         templates = []
@@ -200,6 +201,16 @@ public final class CreatorDNAStore {
 }
 
 extension CreatorDNA {
+    // Mirror the server preset so the first recording needs no catalog fetch.
+    static let founderVlog = CreatorDNA(
+        profileId: "founder_vlog", displayName: "Founder Vlog", avgShotMs: 1650,
+        cutEnergy: .fast, humorStyle: .founderDirect, memeDensity: 0.08,
+        overlayFrequency: 0.55, captionStyle: .cleanBold,
+        visualVibe: "Daylight desk shots, handheld demos and crisp metrics.",
+        pacingNotes: "Lead with the result. Cut to proof on each number.",
+        preferredSources: [.talkingHead, .cameraRoll, .textCard], avoidTags: ["slapstick", "glitch"]
+    )
+
     /// The same DNA under another profile id (version and traits unchanged).
     func reassigned(to profileId: String, displayName: String? = nil) -> CreatorDNA {
         CreatorDNA(

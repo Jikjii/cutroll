@@ -67,7 +67,9 @@ def test_feedback_seeds_once_and_direct_uses_learned_profile_and_template(client
     assert "cutroll://seed/" not in response.text
     primary, decorated = response.json()["beats"]
     assert primary["source"] == "text_card" and primary["remote_asset_url"] is None
-    assert primary["overlay"]["type"] == decorated["overlay"]["type"] == "callout_card"
+    # The planned decoration gets the single overlay slot ahead of a fallback.
+    assert primary["overlay"] is None
+    assert decorated["overlay"]["type"] == "callout_card"
     assert decorated["overlay"]["asset_url"] is None
 
 

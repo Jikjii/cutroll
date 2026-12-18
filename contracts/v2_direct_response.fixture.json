@@ -28,6 +28,7 @@
     {
       "id": 1,
       "clause_id": 10,
+      "cleaned_text": "Coffee first.",
       "start_ms": 0,
       "end_ms": 1400,
       "source": "camera_roll",
@@ -55,6 +56,7 @@
     {
       "id": 2,
       "clause_id": 11,
+      "cleaned_text": "Always.",
       "start_ms": 1500,
       "end_ms": 2900,
       "source": "stock_video",

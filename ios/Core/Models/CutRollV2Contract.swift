@@ -622,6 +622,7 @@ public struct EDLBeat: Codable, Sendable, Equatable, Identifiable {
     public let overlay: BeatOverlay?
     public let confidence: Double
     public let rationale: String?
+    public let cleanedText: String?
 
     public init(
         id: Int,
@@ -639,7 +640,8 @@ public struct EDLBeat: Codable, Sendable, Equatable, Identifiable {
         fallbackQuery: String? = nil,
         overlay: BeatOverlay? = nil,
         confidence: Double,
-        rationale: String? = nil
+        rationale: String? = nil,
+        cleanedText: String? = nil
     ) {
         self.id = id
         self.clauseId = clauseId
@@ -657,6 +659,7 @@ public struct EDLBeat: Codable, Sendable, Equatable, Identifiable {
         self.overlay = overlay
         self.confidence = confidence
         self.rationale = rationale
+        self.cleanedText = cleanedText
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -676,6 +679,7 @@ public struct EDLBeat: Codable, Sendable, Equatable, Identifiable {
         case overlay
         case confidence
         case rationale
+        case cleanedText = "cleaned_text"
     }
 
     public init(from decoder: Decoder) throws {
@@ -695,6 +699,7 @@ public struct EDLBeat: Codable, Sendable, Equatable, Identifiable {
         fallbackQuery = try values.decodeIfPresent(String.self, forKey: .fallbackQuery)
         overlay = try values.decodeIfPresent(BeatOverlay.self, forKey: .overlay)
         confidence = try values.decode(Double.self, forKey: .confidence)
+        cleanedText = try values.decodeIfPresent(String.self, forKey: .cleanedText)
         rationale = try values.decodeIfPresent(String.self, forKey: .rationale)
     }
 }

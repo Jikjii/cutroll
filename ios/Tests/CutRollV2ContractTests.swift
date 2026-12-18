@@ -56,6 +56,7 @@ final class CutRollV2ContractTests: XCTestCase {
         XCTAssertEqual(beat.clauseId, response.clauses.first?.id)
         XCTAssertEqual(response.clauses.first?.visualQuery, "coffee pouring into cup")
         XCTAssertEqual(beat.source, .cameraRoll)
+        XCTAssertEqual(beat.cleanedText, "Coffee first.")
         XCTAssertEqual(beat.overlay?.type, .memePopup)
         XCTAssertEqual(beat.overlay?.startOffsetMs, 150)
         XCTAssertNil(response.beats.last?.overlay)
@@ -85,11 +86,13 @@ final class CutRollV2ContractTests: XCTestCase {
         response.removeValue(forKey: "carousel_slides")
         var beats = try XCTUnwrap(response["beats"] as? [[String: Any]])
         beats[0].removeValue(forKey: "clip_start_ms")
+        beats[0].removeValue(forKey: "cleaned_text")
         response["beats"] = beats
         let updated = try JSONSerialization.data(withJSONObject: response)
         let decoded = try decoder.decode(DirectResponse.self, from: updated)
         XCTAssertEqual(decoded.version, "2.0")
         XCTAssertEqual(decoded.carouselSlides, [])
         XCTAssertEqual(decoded.beats.first?.clipStartMs, 0)
+        XCTAssertNil(decoded.beats.first?.cleanedText)
     }
 }

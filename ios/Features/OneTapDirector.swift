@@ -58,6 +58,15 @@ final class DirectedTake: Hashable {
         plan.clauses.first { $0.id == beat.clauseId }
     }
 
+    func transcript(for beat: EDLBeat) -> String {
+        if let copy = beat.cleanedText, !copy.isEmpty { return copy }
+        let spoken = words.filter {
+            let midpoint = ($0.startMs + $0.endMs) / 2
+            return midpoint >= beat.startMs && midpoint < beat.endMs
+        }.map(\.text).joined(separator: " ")
+        return spoken.isEmpty ? (clause(for: beat)?.text ?? beat.visualPrompt) : spoken
+    }
+
     func candidate(for beat: EDLBeat) -> CandidateClipInput? {
         beat.assetLocalIdentifier.flatMap { id in candidates.first { $0.localIdentifier == id } }
     }
@@ -130,7 +139,7 @@ extension EDLBeat {
         EDLBeat(id: id, clauseId: clauseId, startMs: startMs, endMs: endMs, source: source, layout: layout,
                 motion: motion, sfx: sfx, assetLocalIdentifier: assetLocalIdentifier,
                 remoteAssetURL: remoteAssetURL, clipStartMs: clipStartMs, visualPrompt: visualPrompt,
-                fallbackQuery: fallbackQuery, overlay: overlay, confidence: confidence, rationale: rationale)
+                fallbackQuery: fallbackQuery, overlay: overlay, confidence: confidence, rationale: rationale, cleanedText: cleanedText)
     }
 
     /// The same beat filled with a camera-roll clip, centered on its middle keyframe.
@@ -142,14 +151,14 @@ extension EDLBeat {
                        layout: layout, motion: motion, sfx: sfx, assetLocalIdentifier: clip.localIdentifier,
                        remoteAssetURL: nil, clipStartMs: start, visualPrompt: visualPrompt,
                        fallbackQuery: fallbackQuery, overlay: overlay, confidence: confidence,
-                       rationale: "Swapped by creator")
+                       rationale: "Swapped by creator", cleanedText: cleanedText)
     }
 
     func asTextCard() -> EDLBeat {
         EDLBeat(id: id, clauseId: clauseId, startMs: startMs, endMs: endMs, source: .textCard, layout: layout,
                 motion: motion, sfx: sfx, assetLocalIdentifier: nil, remoteAssetURL: nil, clipStartMs: 0,
                 visualPrompt: visualPrompt, fallbackQuery: fallbackQuery, overlay: overlay,
-                confidence: confidence, rationale: rationale)
+                confidence: confidence, rationale: rationale, cleanedText: cleanedText)
     }
 }
 
@@ -229,6 +238,10 @@ final class OneTapDirector {
             candidates: candidates
         )
         let response = try await client.direct(request)
+        let counts = response.fulfillmentSummary
+        print("[V2] Director response: \(response.clauses.count) clauses, \(response.beats.count) beats "
+              + "(camera_roll=\(counts.cameraRollCount), ai_video=\(counts.aiVideoCount), "
+              + "stock_video=\(counts.stockCount), meme_clip=\(counts.memeCount), text_card=\(counts.cardCount))")
         try Task.checkCancellation()
         return DirectedTake(plan: response, mode: mode, words: words, recordingURL: url, candidates: candidates)
     }

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Photos
 import XCTest
 @testable import CutRoll
 
@@ -343,12 +344,29 @@ final class V2IndexerAndClientTests: XCTestCase {
     // MARK: - CreatorDNAStore
 
     @MainActor
+    func testFounderStyleSurvivesFirstLaunchAndMigratesEmptyProfile() throws {
+        let directory = try makeTemporaryDirectory()
+        let store = CreatorDNAStore(directory: directory)
+        let initial = try XCTUnwrap(store.activeDNA)
+        XCTAssertEqual(initial.profileId, store.profileId)
+        XCTAssertEqual(initial.displayName, "Founder Vlog")
+        XCTAssertEqual(initial.avgShotMs, 1650)
+        XCTAssertEqual(initial.humorStyle, .founderDirect)
+        XCTAssertEqual(initial.overlayFrequency, 0.55)
+        let file = directory.appendingPathComponent(CreatorDNAStore.fileName)
+        var legacy = try JSONDecoder().decode(CreatorDNAStore.Snapshot.self, from: Data(contentsOf: file))
+        legacy.activeDNA = nil
+        try JSONEncoder().encode(legacy).write(to: file)
+        XCTAssertEqual(CreatorDNAStore(directory: directory).activeDNA, initial)
+    }
+
+    @MainActor
     func testStorePersistsDNATemplatesAndDefaultsAcrossLaunches() throws {
         let directory = try makeTemporaryDirectory()
         let store = CreatorDNAStore(directory: directory)
         let profileId = store.profileId
         XCTAssertTrue(profileId.hasPrefix("creator-"))
-        XCTAssertNil(store.activeDNA)
+        XCTAssertEqual(store.activeDNA, CreatorDNA.founderVlog.reassigned(to: store.profileId))
         XCTAssertEqual(store.defaults, OneTapDefaults())
 
         store.setActiveDNA(dna(profileId, version: 3))
@@ -447,7 +465,7 @@ final class V2IndexerAndClientTests: XCTestCase {
         let directory = try makeTemporaryDirectory()
         try Data("{ not json".utf8).write(to: directory.appendingPathComponent(CreatorDNAStore.fileName))
         let store = CreatorDNAStore(directory: directory)
-        XCTAssertNil(store.activeDNA)
+        XCTAssertEqual(store.activeDNA, CreatorDNA.founderVlog.reassigned(to: store.profileId))
         XCTAssertEqual(store.defaults, OneTapDefaults())
         XCTAssertEqual(CreatorDNAStore(directory: directory).profileId, store.profileId)
     }
@@ -570,7 +588,7 @@ final class V2IndexerAndClientTests: XCTestCase {
         let packed = await packer.pack((0..<12).map { candidate("clip-\($0)") })
 
         let peak = await gauge.peak
-        XCTAssertLessThanOrEqual(peak, 4)
+        XCTAssertLessThanOrEqual(peak, 2)
         XCTAssertGreaterThan(peak, 1, "clips should be decoded concurrently")
         XCTAssertEqual(packed.count, 11)
         XCTAssertFalse(packed.contains { $0.localIdentifier == "clip-3" })
@@ -671,11 +689,48 @@ final class V2IndexerAndClientTests: XCTestCase {
         XCTAssertNil(KeyframeSampling.averagedEmbedding([], dimension: 3))
     }
 
+    func testLocalVideoOptionsAndSocialFilenameFilters() {
+        for options in [KeyframeSampling.localOptions(.fastFormat), KeyframeSampling.localOptions(.mediumQualityFormat)] {
+            XCTAssertEqual(options.version, .current)
+            XCTAssertFalse(options.isNetworkAccessAllowed)
+        }
+        XCTAssertEqual(CameraRollIndexer.scanLimit, 150)
+        for name in ["TikTok", "rPReplay", "ScreenRecording", "SCREEN_RECORDING", "snaptik", "ssstik",
+                     "SaveInsta", "ReelsDownloader", "Twitter", "YouTube"] {
+            XCTAssertTrue(CameraRollIndexer.isUndeniableJunk(durationSeconds: 6,
+                                                             originalFilename: "copy_\(name)_123.MP4"), name)
+        }
+    }
+
+    func testScanSearchAndCheckpointsBeforeCompletion() async throws {
+        let directory = try makeTemporaryDirectory()
+        let index = VectorIndex(directory: directory, dimension: 2)
+        try await index.beginScan()
+        for i in 1...31 {
+            let meta = IndexedClipMeta(localIdentifier: "clip-\(i)", durationMs: 3000, createdAt: 0,
+                                       aspectRatio: 1, keyframeTimesMs: [600, 1500, 2400], hasLocation: false)
+            try await index.appendScanned(meta: meta, embedding: [1, 0])
+            if [1, 14, 15, 29, 30, 31].contains(i) {
+                let hits = await index.search(query: [1, 0], topK: 50)
+                XCTAssertEqual(hits.count, i)
+                let snapshot = VectorIndex(directory: directory, dimension: 2)
+                try await snapshot.load()
+                let saved = await snapshot.count
+                XCTAssertEqual(saved, i / 15 * 15)
+            }
+        }
+        try await index.flushScan()
+        let snapshot = VectorIndex(directory: directory, dimension: 2)
+        try await snapshot.load()
+        let saved = await snapshot.count
+        XCTAssertEqual(saved, 31)
+    }
+
     func testOnlyUndeniableJunkIsSkipped() {
         XCTAssertTrue(CameraRollIndexer.isUndeniableJunk(durationSeconds: 0.6, originalFilename: "IMG_0001.MOV"))
         XCTAssertTrue(CameraRollIndexer.isUndeniableJunk(durationSeconds: 30, originalFilename: "RPReplay_Final1712.MP4"))
         XCTAssertTrue(CameraRollIndexer.isUndeniableJunk(durationSeconds: .nan, originalFilename: nil))
-        // Stripped metadata, downloads and edits are all admitted.
+        // Missing metadata and ordinary exports are admitted.
         XCTAssertFalse(CameraRollIndexer.isUndeniableJunk(durationSeconds: 1.0, originalFilename: "IMG_0001.MOV"))
         XCTAssertFalse(CameraRollIndexer.isUndeniableJunk(durationSeconds: 12, originalFilename: nil))
         XCTAssertFalse(CameraRollIndexer.isUndeniableJunk(durationSeconds: 12, originalFilename: "trimmed-export.mp4"))
@@ -743,6 +798,29 @@ final class V2IndexerAndClientTests: XCTestCase {
     // MARK: - Preview edits (silent taste loop)
 
     @MainActor
+    func testPreviewCachesMovieUntilEditAndReleasesOldRender() async throws {
+        let plan = try JSONDecoder().decode(DirectResponse.self, from: fixture("direct_response"))
+        let take = DirectedTake(plan: plan, mode: .voiceoverBRoll, words: [],
+                                recordingURL: URL(fileURLWithPath: "/tmp/voice.m4a"), candidates: [])
+        let render = PreviewRender()
+        let bridge = PreviewTestBridge()
+        await render.render(take, using: bridge, dna: .founderVlog)
+        let first = try XCTUnwrap(render.cached(for: take)?.url)
+        XCTAssertEqual(render.progress, 1)
+        await render.render(take, using: bridge, dna: .founderVlog)
+        XCTAssertEqual(render.cached(for: take)?.url, first)
+        XCTAssertNotNil(take.removeOverlay(beatId: 1))
+        XCTAssertNil(render.cached(for: take))
+        await render.render(take, using: bridge, dna: .founderVlog)
+        let next = try XCTUnwrap(render.cached(for: take)?.url)
+        XCTAssertNotEqual(next, first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertEqual(take.transcript(for: take.plan.beats[0]), "Coffee first.")
+        let calls = await bridge.calls
+        XCTAssertEqual(calls, 2)
+    }
+
+    @MainActor
     func testPreviewSwapRemoveOverlayAndRejectMeme() throws {
         let plan = try JSONDecoder().decode(DirectResponse.self, from: fixture("direct_response"))
         let clips = ["coffee-01/L0/001", "mug-02", "kitchen-03"].map { id in
@@ -768,6 +846,7 @@ final class V2IndexerAndClientTests: XCTestCase {
         let beat = take.plan.beats[1]
         XCTAssertEqual(beat.source, .cameraRoll)
         XCTAssertEqual(beat.assetLocalIdentifier, "mug-02")
+        XCTAssertEqual(beat.cleanedText, "Always.")
         XCTAssertNil(beat.remoteAssetURL)
         XCTAssertEqual(beat.clipStartMs, 3000 - 700)
         XCTAssertEqual(take.plan.fulfillmentSummary.cameraRollCount, 2)
@@ -776,5 +855,22 @@ final class V2IndexerAndClientTests: XCTestCase {
         XCTAssertNil(take.removeOverlay(beatId: 2), "no overlay to remove")
         XCTAssertNil(take.swap(beatId: 99))
         XCTAssertEqual(take.revision, 2)
+    }
+}
+
+private actor PreviewTestBridge: V2ExportBridge {
+    private(set) var calls = 0
+    func exportVideo(plan: DirectResponse, voiceoverURL: URL?, talkingHeadURL: URL?, words: [WordToken],
+                     creatorDNA: CreatorDNA?, progress: (@Sendable (Double) -> Void)?) async throws -> URL {
+        calls += 1
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        try Data("render".utf8).write(to: url)
+        progress?(1)
+        return url
+    }
+
+    func exportCarousel(plan: DirectResponse, creatorDNA: CreatorDNA?, targetAspect: TargetAspect,
+                        progress: (@Sendable (Double) -> Void)?) async throws -> [URL] {
+        throw V2ExportBridgeError.nothingToExport
     }
 }
