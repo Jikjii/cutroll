@@ -1,6 +1,6 @@
 import Foundation
 
-public struct WordToken: Codable, Sendable, Identifiable {
+public struct WordToken: Codable, Sendable, Equatable, Identifiable {
     public let id: Int
     public let text: String
     public let startMs: Int
@@ -49,7 +49,7 @@ public struct EDLRequest: Codable, Sendable {
     }
 }
 
-public struct EDLClause: Codable, Sendable, Identifiable {
+public struct EDLClause: Codable, Sendable, Equatable, Identifiable {
     public let id: Int
     public let text: String
     public let startMs: Int

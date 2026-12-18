@@ -1,0 +1,67 @@
+{
+  "words": [
+    {
+      "id": 0,
+      "text": "Coffee",
+      "startMs": 0,
+      "endMs": 550
+    },
+    {
+      "id": 1,
+      "text": "first.",
+      "startMs": 620,
+      "endMs": 1400
+    },
+    {
+      "id": 2,
+      "text": "Always.",
+      "startMs": 1500,
+      "endMs": 2900
+    }
+  ],
+  "mode": "voiceover_broll",
+  "output_format": "video",
+  "target_duration_s": 15,
+  "template_id": "quick-reveal",
+  "creator_dna": {
+    "profile_id": "creator-17",
+    "display_name": "Mira Chen",
+    "avg_shot_ms": 1450,
+    "cut_energy": "fast",
+    "humor_style": "dry_deadpan",
+    "meme_density": 0.25,
+    "overlay_frequency": 0.5,
+    "caption_style": "kinetic_pop",
+    "visual_vibe": "Warm daylight, handheld close-ups",
+    "pacing_notes": "Hold the reveal for a beat.",
+    "preferred_sources": [
+      "camera_roll",
+      "stock_video",
+      "text_card"
+    ],
+    "avoid_tags": [
+      "flashing",
+      "pranks"
+    ],
+    "version": 4
+  },
+  "reference_face_jpeg_base64": "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==",
+  "candidates": [
+    {
+      "local_identifier": "coffee-01/L0/001",
+      "duration_ms": 4800,
+      "aspect_ratio": 0.5625,
+      "clip_score": 0.875,
+      "strip_jpeg_base64": "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==",
+      "keyframe_times_ms": [
+        0,
+        1600,
+        3200
+      ],
+      "has_location": true,
+      "created_at": 1735732800.125
+    }
+  ],
+  "allow_ai_generation": false,
+  "max_ai_clips": 0
+}

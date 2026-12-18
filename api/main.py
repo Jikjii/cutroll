@@ -1,41 +1,17 @@
 import os
-from typing import Literal, Optional
+
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
+
+if __package__:
+    from .schemas import EDLClause, EDLRequest, EDLResponse, WordToken
+else:  # Render runs uvicorn main:app from api/.
+    from schemas import EDLClause, EDLRequest, EDLResponse, WordToken
 
 app = FastAPI(title="CutRoll EDL Engine")
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 MODEL_NAME = os.getenv("EDL_MODEL", "gemini-3.5-flash-lite")
-
-
-class WordToken(BaseModel):
-    id: int
-    text: str
-    startMs: int
-    endMs: int
-
-
-class EDLRequest(BaseModel):
-    words: list[WordToken]
-    targetSec: int = Field(ge=5, le=180)
-    mode: Literal["talking_broll", "voiceover_broll"]
-
-
-class EDLClause(BaseModel):
-    id: int
-    text: str
-    startMs: int
-    endMs: int
-    priority: int = Field(ge=1, le=10)
-    role: Literal["hook", "body", "cta"]
-    isRetake: bool
-    visualQuery: Optional[str] = None
-
-
-class EDLResponse(BaseModel):
-    clauses: list[EDLClause]
 
 
 SYSTEM_PROMPT = """You are a ruthless short-form video editor producing structured Edit Decision Lists (EDLs).

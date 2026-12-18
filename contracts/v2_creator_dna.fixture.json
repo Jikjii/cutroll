@@ -1,0 +1,22 @@
+{
+  "profile_id": "creator-17",
+  "display_name": "Mira Chen",
+  "avg_shot_ms": 1450,
+  "cut_energy": "fast",
+  "humor_style": "dry_deadpan",
+  "meme_density": 0.25,
+  "overlay_frequency": 0.5,
+  "caption_style": "kinetic_pop",
+  "visual_vibe": "Warm daylight, handheld close-ups",
+  "pacing_notes": "Hold the reveal for a beat.",
+  "preferred_sources": [
+    "camera_roll",
+    "stock_video",
+    "text_card"
+  ],
+  "avoid_tags": [
+    "flashing",
+    "pranks"
+  ],
+  "version": 4
+}

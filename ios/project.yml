@@ -84,5 +84,7 @@ targets:
     platform: iOS
     sources:
       - path: Tests
+      - path: ../contracts
+        buildPhase: resources
     dependencies:
       - target: CutRoll
