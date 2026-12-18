@@ -91,6 +91,8 @@ struct V2Artwork {
 }
 
 enum V2OverlayLayerBuilder {
+    static let captionTop: CGFloat = 1320
+
     struct Item: Sendable {
         let name: String
         let frame: CGRect
@@ -210,40 +212,52 @@ enum V2OverlayLayerBuilder {
         return Item(name: "text_card", frame: rect, image: bitmap, start: window.start, end: window.end, pop: false)
     }
 
-    /// Align corrected copy to each beat on the edited timeline.
-    /// Preserve ASR timings for one-to-one edits, otherwise weight by word length.
-    static func captionWords(_ segments: [TimelineSegment], words: [WordToken],
-                             beats: [EDLBeat]) -> [TimedCaptionWord] {
-        let windows = V2TimelineMath.windows(beats, segments: segments)
-        guard windows.contains(where: { $0.beat?.cleanedText != nil }) else {
-            return ExportTimeline.captionWords(segments: segments, transcript: words)
-        }
-        return windows.flatMap { window -> [TimedCaptionWord] in
-            let clean = window.beat?.cleanedText?.split(whereSeparator: { $0.isWhitespace }) ?? []
-            let text = clean.isEmpty ? (window.beat == nil ? "" : window.text) : clean.joined(separator: " ")
-            let segment = TimelineSegment(clauseId: window.beat?.clauseId ?? 0, text: text,
-                                          sourceStartMs: window.sourceStart,
-                                          sourceEndMs: window.sourceStart + window.duration,
-                                          compStartMs: window.start)
-            let raw = ExportTimeline.captionWords(segments: [segment], transcript: words)
-            guard !clean.isEmpty else { return raw }
-            guard clean.count == raw.count else { return ExportTimeline.estimatedWords(for: segment) }
-            return zip(clean, raw).map { word, timing in
-                TimedCaptionWord(text: String(word), startMs: timing.startMs, endMs: timing.endMs)
+    /// Assign each word once, even when a clause spans several shots. Estimate
+    /// missing transcript timings at clause scope so gaps don't repeat the copy.
+    static func captionGroups(_ segments: [TimelineSegment], words: [WordToken],
+                              beats: [EDLBeat]) -> [(end: Int, words: [TimedCaptionWord])] {
+        let transcript = ExportTimeline.captionWords(segments: segments, transcript: words)
+        return V2TimelineMath.windows(beats, segments: segments).compactMap { window in
+            guard window.beat?.source != .textCard else { return nil }
+            var tokens = transcript.filter {
+                let midpoint = ($0.startMs + $0.endMs) / 2
+                return midpoint >= window.start && midpoint < window.end
             }
+            let clean = window.beat?.cleanedText?.split(whereSeparator: { $0.isWhitespace }) ?? []
+            if !clean.isEmpty && clean.count != tokens.count {
+                let segment = TimelineSegment(clauseId: window.beat?.clauseId ?? 0, text: clean.joined(separator: " "),
+                                              sourceStartMs: window.sourceStart,
+                                              sourceEndMs: window.sourceStart + window.duration,
+                                              compStartMs: window.start)
+                tokens = ExportTimeline.estimatedWords(for: segment)
+            }
+            let timed = tokens.enumerated().compactMap { index, token -> TimedCaptionWord? in
+                var text = clean.isEmpty ? token.text : String(clean[index])
+                while text.last == "," || text.last == "." { text.removeLast() }
+                let start = max(window.start, token.startMs), end = min(window.end, token.endMs)
+                guard !text.isEmpty, start < end else { return nil }
+                return TimedCaptionWord(text: text, startMs: start, endMs: end)
+            }
+            return (window.end, timed)
         }
     }
 
     static func captions(_ segments: [TimelineSegment], words: [WordToken], beats: [EDLBeat] = [],
                          art: V2Artwork) -> [Item] {
-        let tokens = captionWords(segments, words: words, beats: beats)
         let kinetic = art.style == .kineticPop
         let minimal = art.style == .minimalSub
-        let pages = kinetic
-            ? tokens.map { CaptionPage(words: [$0], startMs: $0.startMs, endMs: $0.endMs) }
-            : ExportTimeline.pages(words: tokens, preset: minimal ? .minimalSub : .cleanBold,
-                                   totalMs: segments.last?.compEndMs ?? 0)
-        let frame = CGRect(x: 68, y: minimal ? 1510 : 1320, width: 944, height: minimal ? 142 : 224)
+        // Page holds and gap bridging must also stop at the cut.
+        let pages = captionGroups(segments, words: words, beats: beats).flatMap { group -> [CaptionPage] in
+            if kinetic {
+                return group.words.map { CaptionPage(words: [$0], startMs: $0.startMs, endMs: $0.endMs) }
+            }
+            return ExportTimeline.pages(words: group.words, preset: minimal ? .minimalSub : .cleanBold,
+                                        totalMs: group.end).compactMap { page in
+                guard page.startMs < group.end else { return nil }
+                return CaptionPage(words: page.words, startMs: page.startMs, endMs: min(page.endMs, group.end))
+            }
+        }
+        let frame = CGRect(x: 68, y: minimal ? 1510 : captionTop, width: 944, height: minimal ? 142 : 224)
         return pages.compactMap { page in
             autoreleasepool {
                 let image = V2Artwork.renderer(frame.size).image { ctx in

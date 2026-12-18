@@ -76,7 +76,7 @@ async def search_reaction(
     client: httpx.AsyncClient, query: str, *, humor: HumorStyle | None = None,
     meme_id: str | None = None, sticker: bool = False,
 ) -> Reaction | None:
-    local = await attempt(_local(query, humor, meme_id), 1.1)
+    local = await attempt(_local(query, humor, meme_id), 1.1, provider="zeitgeist")
     if isinstance(local, Reaction):
         return local
     if isinstance(local, Seed):
@@ -87,7 +87,7 @@ async def search_reaction(
             continue
         key = os.getenv(name)
         if key and query.strip():
-            match = await attempt(search(client, key, category, query), TIMEOUT)
+            match = await attempt(search(client, key, category, query), TIMEOUT, provider=name.removesuffix("_API_KEY"))
             if match:
                 return Reaction(match.url, local.meme_id) if local else match
     return None

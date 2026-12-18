@@ -6,9 +6,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import attempt, media_url
+from . import media_url
 
 TIMEOUT = 12.0
+DEFAULT_MODEL = "minimax/h3-max-turbo/text-to-video"
 ESTIMATED_DURATION_S = 3
 
 
@@ -23,12 +24,18 @@ def _video(data: dict) -> str | None:
 
 
 async def _generate(client: httpx.AsyncClient, key: str, prompt: str) -> str | None:
-    model = os.getenv("FAL_VIDEO_MODEL") or "minimax/h3-max-turbo/text-to-video"
+    model = os.getenv("FAL_VIDEO_MODEL", "").strip().strip("/") or DEFAULT_MODEL
     headers = {"Authorization": f"Key {key}"}
+    payload: dict[str, str | int] = {
+        "prompt": f"Faceless POV or scenery only. No faces or likenesses. {prompt}",
+        "aspect_ratio": "9:16",
+    }
+    if model == DEFAULT_MODEL:
+        # H3 defaults to five seconds. Match the duration budgeted by fulfillment.
+        payload.update(duration=ESTIMATED_DURATION_S, resolution="768P", prompt_expansion_mode="disabled")
     response = await client.post(
         f"https://fal.run/{model}", headers=headers, timeout=TIMEOUT,
-        json={"prompt": f"Faceless POV or scenery only. No faces or likenesses. {prompt}",
-              "aspect_ratio": "9:16", "resolution": "768P", "prompt_expansion_mode": "disabled"},
+        json=payload,
     )
     response.raise_for_status()
     data = response.json()
@@ -62,7 +69,7 @@ async def _generate(client: httpx.AsyncClient, key: str, prompt: str) -> str | N
 
 
 async def generate_video(client: httpx.AsyncClient, prompt: str) -> str | None:
-    key = os.getenv("FAL_KEY")
+    key = os.getenv("FAL_KEY", "").strip()
     if not key or not prompt.strip():
         return None
-    return await attempt(_generate(client, key, prompt), TIMEOUT)
+    return await asyncio.wait_for(_generate(client, key, prompt), TIMEOUT)

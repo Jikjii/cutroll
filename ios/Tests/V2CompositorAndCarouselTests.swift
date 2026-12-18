@@ -144,6 +144,39 @@ final class V2CompositorAndCarouselTests: XCTestCase {
         }
     }
 
+    func testWideMemesFitWithoutMotionAboveCaptions() {
+        let canvas = V2TimelineMath.canvas
+        let rotation = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 1920, ty: 0)
+        let examples: [(CGSize, CGAffineTransform)] = [
+            (CGSize(width: 1920, height: 1080), .identity),
+            (CGSize(width: 1080, height: 1920), rotation),
+            (CGSize(width: 900, height: 900), .identity),
+            (CGSize(width: 760, height: 1000), .identity)
+        ]
+        for (size, orientation) in examples {
+            let ramp = V2MultiTrackCompositor.visualRamp(size: size, preferred: orientation, rect: canvas,
+                                                         motion: .punchIn, source: .memeClip)
+            let input = CGRect(origin: .zero, size: size)
+            let frame = input.applying(ramp.from)
+            let oriented = input.applying(orientation)
+            XCTAssertEqual(ramp.from, ramp.to)
+            XCTAssertTrue(ramp.rect.insetBy(dx: -0.01, dy: -0.01).contains(frame))
+            XCTAssertEqual(frame.width / frame.height, oriented.width / oriented.height, accuracy: 0.001)
+            XCTAssertEqual(frame.midX, canvas.midX, accuracy: 0.01)
+            XCTAssertGreaterThanOrEqual(frame.minY, -0.01)
+            XCTAssertLessThan(frame.maxY, V2OverlayLayerBuilder.captionTop)
+            if oriented.width >= oriented.height { XCTAssertEqual(frame.width, canvas.width, accuracy: 0.01) }
+        }
+        let landscape = CGSize(width: 1920, height: 1080)
+        for source in [BeatSource.stockVideo, .cameraRoll, .aiVideo, .memeClip] {
+            let preferred = source == .memeClip ? rotation : .identity
+            let ramp = V2MultiTrackCompositor.visualRamp(size: landscape, preferred: preferred, rect: canvas,
+                                                         motion: .punchIn, source: source)
+            XCTAssertEqual(ramp.rect, canvas)
+            XCTAssertNotEqual(ramp.from, ramp.to)
+        }
+    }
+
     func testEveryOverlayTypeAndPositionUsesEditedTime() throws {
         let art = V2Artwork(nil)
         let image = V2Artwork.renderer(CGSize(width: 16, height: 16)).image { ctx in
@@ -182,10 +215,10 @@ final class V2CompositorAndCarouselTests: XCTestCase {
         let words = [WordToken(id: 1, text: "152nd", startMs: 530, endMs: 800),
                      WordToken(id: 2, text: "video", startMs: 900, endMs: 1400)]
         func caption(_ cleaned: String?) -> [TimedCaptionWord] {
-            let beat = EDLBeat(id: 1, clauseId: 1, startMs: 500, endMs: 1500, source: .textCard,
+            let beat = EDLBeat(id: 1, clauseId: 1, startMs: 500, endMs: 1500, source: .stockVideo,
                                layout: .fullscreen, motion: .none, sfx: .none, visualPrompt: "Card",
                                confidence: 1, cleanedText: cleaned)
-            return V2OverlayLayerBuilder.captionWords(segments, words: words, beats: [beat])
+            return V2OverlayLayerBuilder.captionGroups(segments, words: words, beats: [beat]).flatMap { $0.words }
         }
         XCTAssertEqual(caption(nil).map(\.text), ["152nd", "video"])
         XCTAssertEqual(caption("15-second video"), [
@@ -193,10 +226,43 @@ final class V2CompositorAndCarouselTests: XCTestCase {
             TimedCaptionWord(text: "video", startMs: 400, endMs: 900)
         ])
         let changed = caption("12 views, bro")
-        XCTAssertEqual(changed.map(\.text), ["12", "views,", "bro"])
+        XCTAssertEqual(changed.map(\.text), ["12", "views", "bro"])
         XCTAssertEqual(changed.first?.startMs, 0)
         XCTAssertEqual(changed.last?.endMs, 1000)
         XCTAssertEqual(changed[0].endMs, changed[1].startMs)
+    }
+
+    func testCaptionsStopAtCutsAndSkipTextCardsWithOrWithoutCleanedCopy() {
+        let segments = V2TimelineMath.segments([clause(1, 500, 1700)], durationMs: 1700)
+        let words = [WordToken(id: 1, text: "One,", startMs: 510, endMs: 850),
+                     WordToken(id: 2, text: "Card.", startMs: 850, endMs: 1050),
+                     WordToken(id: 3, text: "3.14...", startMs: 1050, endMs: 1260),
+                     WordToken(id: 4, text: "Why?", startMs: 1270, endMs: 1440),
+                     WordToken(id: 5, text: "Yes!", startMs: 1450, endMs: 1690)]
+        let sources: [BeatSource] = [.cameraRoll, .textCard, .memeClip, .stockVideo]
+        let copy = ["First.", "Card!", "3.14, Why?", "Yes!"]
+        for corrected in [false, true] {
+            let beats = sources.enumerated().map { i, source in
+                EDLBeat(id: i, clauseId: 1, startMs: 500 + i * 300, endMs: 800 + i * 300, source: source,
+                        layout: .fullscreen, motion: .none, sfx: .none, visualPrompt: "Test", confidence: 1,
+                        cleanedText: corrected ? copy[i] : nil)
+            }
+            let groups = V2OverlayLayerBuilder.captionGroups(segments, words: words, beats: beats)
+            let tokens = groups.flatMap { $0.words }
+            XCTAssertEqual(tokens.map(\.text), [corrected ? "First" : "One", "3.14", "Why?", "Yes!"])
+            XCTAssertEqual(tokens.map(\.startMs), [10, 600, 770, 950])
+            XCTAssertEqual(tokens.map(\.endMs), [300, 760, 900, 1190])
+            for style in CaptionStyle.allCases {
+                let items = V2OverlayLayerBuilder.captions(segments, words: words, beats: beats,
+                                                          art: V2Artwork(nil, style: style))
+                XCTAssertEqual(items.first?.end, 300)
+                XCTAssertTrue(items.contains { $0.start == 600 })
+                XCTAssertTrue(items.contains { $0.start == 950 })
+                XCTAssertTrue(items.allSatisfy {
+                    $0.end <= 300 || ($0.start >= 600 && $0.end <= 900) || ($0.start >= 900 && $0.end <= 1200)
+                })
+            }
+        }
     }
 
     func testCaptionStylesRespectWordTimesAndClauseFallback() throws {

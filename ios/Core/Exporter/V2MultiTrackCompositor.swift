@@ -7,6 +7,33 @@ enum V2MultiTrackCompositor {
     private typealias Window = V2TimelineMath.Window
     private typealias Item = V2OverlayLayerBuilder.Item
 
+    private static func memeFrame(size: CGSize, in rect: CGRect) -> CGRect? {
+        guard size.height > 0, size.width / size.height > 0.75 else { return nil }
+        var safe = rect
+        safe.size.height = min(rect.maxY, V2OverlayLayerBuilder.captionTop - 40) - rect.minY
+        var fit = AVMakeRect(aspectRatio: size, insideRect: safe)
+        if rect == V2TimelineMath.canvas {
+            // Stay near the canvas center, lifting taller memes clear of captions.
+            fit.origin.y = min(rect.height * 0.45 - fit.height / 2, safe.maxY - fit.height)
+        }
+        return fit
+    }
+
+    static func visualRamp(size: CGSize, preferred: CGAffineTransform, rect: CGRect,
+                           motion: CameraMotion, source: BeatSource?) -> V2TimelineMath.Ramp {
+        let oriented = CGRect(origin: .zero, size: size).applying(preferred)
+        guard source == .memeClip, let fit = memeFrame(size: oriented.size, in: rect) else {
+            return V2TimelineMath.ramp(size: size, preferred: preferred, rect: rect, motion: motion)
+        }
+        // A zoom or pan would crop the baked-in copy again during the shot.
+        let scale = fit.width / oriented.width
+        let transform = preferred
+            .concatenating(CGAffineTransform(translationX: -oriented.minX, y: -oriented.minY))
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(translationX: fit.minX, y: fit.minY))
+        return V2TimelineMath.Ramp(from: transform, to: transform, rect: fit)
+    }
+
     private struct Clip {
         // Keep the asset alive while its track is used for insertion.
         let asset: AVAsset
@@ -23,7 +50,7 @@ enum V2MultiTrackCompositor {
         }
 
         func insert(into destination: AVMutableCompositionTrack, window: Window, offset: Int,
-                    rect: CGRect, motion: CameraMotion) throws -> Placement {
+                    rect: CGRect, motion: CameraMotion, visualSource: BeatSource? = nil) throws -> Placement {
             let source = ExportTimeline.brollSourceRange(requestedStartMs: offset, windowMs: window.duration,
                                                          assetDurationMs: VideoExporter.ms(range.duration))
             let selection = CMTimeRange(start: range.start + VideoExporter.time(source.startMs),
@@ -34,7 +61,8 @@ enum V2MultiTrackCompositor {
                 destination.scaleTimeRange(CMTimeRange(start: at, duration: selection.duration),
                                            toDuration: VideoExporter.time(window.duration))
             }
-            let ramp = V2TimelineMath.ramp(size: size, preferred: orientation, rect: rect, motion: motion)
+            let ramp = V2MultiTrackCompositor.visualRamp(size: size, preferred: orientation, rect: rect,
+                                                         motion: motion, source: visualSource)
             return Placement(id: destination.trackID, ramp: ramp)
         }
     }
@@ -186,12 +214,15 @@ enum V2MultiTrackCompositor {
                     layers.append(ambient)
                 }
                 if let placed = try? clip.insert(into: foreground, window: window, offset: offset,
-                                                 rect: rects.visual, motion: beat?.motion ?? .none) {
+                                                 rect: rects.visual, motion: beat?.motion ?? .none,
+                                                 visualSource: beat?.source) {
                     layers.append(placed)
                     fallback = false
                 }
             case .image(let image):
-                let rect = rects.visual
+                let rect = beat?.source == .memeClip
+                    ? memeFrame(size: image.size, in: rects.visual) ?? rects.visual
+                    : rects.visual
                 let bitmap = V2Artwork.renderer(rect.size).image { _ in
                     V2Artwork.fill(image, in: CGRect(origin: .zero, size: rect.size))
                 }
@@ -275,6 +306,7 @@ enum V2MultiTrackCompositor {
         result.instructions = scenes.map { scene in
             let instruction = AVMutableVideoCompositionInstruction()
             instruction.timeRange = scene.range
+            instruction.backgroundColor = UIColor.black.cgColor
             instruction.layerInstructions = scene.placements.reversed().map { $0.instruction(scene.range) }
             return instruction
         }

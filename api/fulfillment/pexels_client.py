@@ -4,7 +4,7 @@ import os
 
 import httpx
 
-from . import attempt, media_url
+from . import media_url
 
 TIMEOUT = 5.0
 
@@ -35,4 +35,4 @@ async def search_video(client: httpx.AsyncClient, query: str) -> str | None:
     key = os.getenv("PEXELS_API_KEY")
     if not key or not query.strip():
         return None
-    return await attempt(_search(client, key, query), TIMEOUT)
+    return await _search(client, key, query)

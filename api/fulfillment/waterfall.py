@@ -9,18 +9,22 @@ from api.schemas import (
     BeatOverlay, BeatSource, CarouselSlide, EDLBeat, FulfillmentSummary, HumorStyle, OverlayType,
 )
 
-from . import fal_client, meme_client, pexels_client
+from . import attempt, fal_client, meme_client, pexels_client
 
 
 async def _primary(client: httpx.AsyncClient, item: EDLBeat | CarouselSlide, humor):
     query = (item.fallback_query if isinstance(item, EDLBeat) else None) or item.visual_prompt
     if item.source == BeatSource.ai_video:
-        item.remote_asset_url = await fal_client.generate_video(client, item.visual_prompt)
+        item.remote_asset_url = await attempt(
+            fal_client.generate_video(client, item.visual_prompt), provider="fal", prompt=item.visual_prompt,
+        )
         if item.remote_asset_url:
             return
         item.source = BeatSource.stock_video
     if item.source == BeatSource.stock_video:
-        item.remote_asset_url = await pexels_client.search_video(client, query)
+        item.remote_asset_url = await attempt(
+            pexels_client.search_video(client, query), pexels_client.TIMEOUT, provider="pexels",
+        )
     elif item.source == BeatSource.meme_clip:
         reaction = await meme_client.search_reaction(client, query, humor=humor)
         item.remote_asset_url = reaction.url if reaction else None

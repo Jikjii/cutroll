@@ -332,7 +332,7 @@ class DirectorTests(OfflineTest):
 
 class ProviderTests(OfflineTest):
     async def test_direct_and_queued_fal(self):
-        os.environ["FAL_KEY"] = "test-fal"
+        os.environ["FAL_KEY"] = "  test-fal \n"
         queue = "https://queue.fal.run/example/model/requests/abc"
         url = "https://media.test/generated.mp4"
         replies = iter([
@@ -348,19 +348,51 @@ class ProviderTests(OfflineTest):
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             self.assertEqual(await fal_client.generate_video(client, "pour"), url)
-            os.environ["FAL_VIDEO_MODEL"] = "example/model"
+            os.environ["FAL_VIDEO_MODEL"] = " /example/model/ \n"
             with patch("api.fulfillment.fal_client.asyncio.sleep", new_callable=AsyncMock):
                 self.assertEqual(await fal_client.generate_video(client, "pour"), url)
-        self.assertEqual(requests[0].url.path, "/minimax/h3-max-turbo/text-to-video")
-        self.assertEqual(requests[0].headers["Authorization"], "Key test-fal")
+            os.environ["FAL_KEY"] = " \t"
+            self.assertIsNone(await fal_client.generate_video(client, "pour"))
+        self.assertEqual(str(requests[0].url), "https://fal.run/minimax/h3-max-turbo/text-to-video")
+        for request in requests:
+            self.assertEqual(request.headers["Authorization"], "Key test-fal")
         self.assertEqual(requests[0].extensions["timeout"]["read"], 12)
         body = json.loads(requests[0].content)
         self.assertEqual(body, {
             "prompt": "Faceless POV or scenery only. No faces or likenesses. pour",
-            "aspect_ratio": "9:16", "resolution": "768P", "prompt_expansion_mode": "disabled",
+            "aspect_ratio": "9:16", "duration": 3, "resolution": "768P", "prompt_expansion_mode": "disabled",
         })
-        self.assertEqual(requests[1].url.path, "/example/model")
+        self.assertEqual(str(requests[1].url), "https://fal.run/example/model")
+        self.assertEqual(json.loads(requests[1].content), {"prompt": body["prompt"], "aspect_ratio": "9:16"})
         self.assertEqual([str(r.url) for r in requests[2:]], [queue + "/status"] * 2 + [queue])
+
+    async def test_waterfall_logs_http_details_and_keeps_falling_back(self):
+        os.environ.update(FAL_KEY="test-fal", PEXELS_API_KEY="test-stock")
+        slide = CarouselSlide(index=0, headline="A", body="B", source="ai_video",
+                              visual_prompt="private query", overlay_style="clean_bold")
+        detail = "invalid input".ljust(300, "x")
+
+        def handle(request):
+            if request.url.host == "fal.run":
+                return httpx.Response(422, text=detail + "truncated")
+            return httpx.Response(403, text="denied test-stock")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        with patch.object(httpx, "AsyncClient", return_value=client), self.assertLogs(
+            "api.fulfillment", level="WARNING"
+        ) as logs:
+            summary = await waterfall.fulfill([], [slide], humor=None, input_tokens=0, output_tokens=0)
+        self.assertEqual(summary.card_count, 1)
+        fal, stock = logs.output
+        self.assertIn("fal lookup failed HTTP 422", fal)
+        self.assertIn("https://fal.run/minimax/h3-max-turbo/text-to-video", fal)
+        self.assertIn(detail, fal)
+        self.assertNotIn("truncated", fal)
+        self.assertIn("pexels lookup failed HTTP 403", stock)
+        self.assertIn("https://api.pexels.com/v1/videos/search", stock)
+        self.assertIn("denied", stock)
+        self.assertNotIn("test-stock", stock)
+        self.assertNotIn("private", stock)
 
     async def test_timeout_to_portrait_stock_then_card(self):
         os.environ.update(FAL_KEY="test-fal", PEXELS_API_KEY="test-stock")
