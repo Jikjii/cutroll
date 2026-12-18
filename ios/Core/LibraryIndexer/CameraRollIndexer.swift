@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import Foundation
 import Observation
 import Photos
@@ -70,12 +71,20 @@ final class CameraRollIndexer {
         }
     }
 
+    /// The only clips v2 never indexes: too short to cut to, or iOS screen
+    /// recordings. Everything else is admitted; the director decides what fits.
+    nonisolated static func isUndeniableJunk(durationSeconds: Double, originalFilename: String?) -> Bool {
+        guard durationSeconds.isFinite, durationSeconds >= minimumDurationSeconds else { return true }
+        return originalFilename?.hasPrefix("RPReplay") == true
+    }
+
+    nonisolated static let minimumDurationSeconds: Double = 1.0
+
     // All PhotoKit enumeration, frame decoding, and disk I/O run off the main actor.
     private actor Scanner {
         let index: VectorIndex
         let encoder: MobileCLIPEncoder
         private var videos: PHFetchResult<PHAsset>?
-        private var usingDedicatedAlbum = false
         private var indexed = 0
         private var unsaved = 0
 
@@ -88,32 +97,20 @@ final class CameraRollIndexer {
             try await index.beginScan()
             indexed = 0
             unsaved = 0
+            // Whole library, newest first. No album gate and no camera-metadata
+            // gate: PhotoKit's fast formats strip QuickTime metadata, which
+            // used to filter out every real iPhone clip.
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-            let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
-            for i in 0..<albums.count {
-                let album = albums.object(at: i)
-                guard album.localizedTitle?.caseInsensitiveCompare("CutRoll") == .orderedSame else { continue }
-                options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.video.rawValue)
-                let result = PHAsset.fetchAssets(in: album, options: options)
-                guard result.count > 0 else { continue }
-                usingDedicatedAlbum = true
-                videos = result
-                print("[INDEXER] Using dedicated 'CutRoll' album (\(result.count) videos)")
-                return result.count
-            }
-            usingDedicatedAlbum = false
-            options.predicate = nil
             let result = PHAsset.fetchAssets(with: .video, options: options)
             videos = result
-            print("[INDEXER] Scanning full library with camera-original filter (\(result.count) raw videos)")
+            print("[INDEXER] Scanning \(result.count) library videos (3 keyframes each)")
             return result.count
         }
 
         func scan(_ range: Range<Int>, progress: @MainActor @Sendable (Int) -> Void) async throws -> Int {
             guard let videos else { return 0 }
             var skipped = 0
-            let requireCameraMetadata = !usingDedicatedAlbum
             for start in stride(from: range.lowerBound, to: range.upperBound, by: 20) {
                 try Task.checkCancellation()
                 // Autorelease pools cannot span suspension points. Drain PhotoKit's batch
@@ -124,31 +121,29 @@ final class CameraRollIndexer {
                 for asset in assets {
                     try Task.checkCancellation()
                     let id = asset.localIdentifier
-                    let cache = await index.checkCache(id, requireCameraMetadata: requireCameraMetadata)
-                    if cache == .admitted {
+                    if await index.checkCache(id) == .admitted {
                         indexed += 1
                         continue
                     }
-                    switch await Self.centerFrame(
-                        asset, requireCameraMetadata: requireCameraMetadata, cached: cache == .needsCameraCheck
-                    ) {
+                    switch await Self.keyframes(asset) {
                     case .filtered:
                         skipped += 1
                         continue
                     case .unavailable:
                         continue
-                    case .verifiedCache:
-                        await index.admitVerifiedClip(id)
-                    case .frame(let frame):
-                        let vector = try await encoder.encode(image: frame)
-                        let duration = Int(asset.duration * 1000)
+                    case .frames(let frames):
+                        var embeddings = [[Float]]()
+                        for frame in frames {
+                            embeddings.append(try await encoder.encode(image: frame.image))
+                        }
+                        guard let vector = KeyframeSampling.averagedEmbedding(embeddings) else { continue }
                         let meta = IndexedClipMeta(
                             localIdentifier: id,
-                            durationMs: duration,
+                            durationMs: Int(asset.duration * 1000),
                             createdAt: asset.creationDate?.timeIntervalSince1970 ?? 0,
                             aspectRatio: Float(asset.pixelWidth) / Float(max(1, asset.pixelHeight)),
-                            keyframeTimeMs: duration / 2,
-                            cameraVerified: requireCameraMetadata
+                            keyframeTimesMs: frames.map(\.timeMs),
+                            hasLocation: asset.location != nil
                         )
                         await index.append(meta: meta, embedding: vector)
                     }
@@ -169,63 +164,46 @@ final class CameraRollIndexer {
             return skipped
         }
 
-        private enum FrameResult: Sendable {
-            case frame(CGImage), verifiedCache, filtered, unavailable
+        private struct Keyframe: @unchecked Sendable {
+            let image: CGImage
+            let timeMs: Int
         }
 
-        private static func centerFrame(_ video: PHAsset, requireCameraMetadata: Bool, cached: Bool) async -> FrameResult {
-            if requireCameraMetadata,
-               PHAssetResource.assetResources(for: video).first?.originalFilename.hasPrefix("RPReplay") == true {
+        private enum FrameResult: @unchecked Sendable {
+            case frames([Keyframe]), filtered, unavailable
+        }
+
+        /// Decodes the 20% / 50% / 80% frames, center-cropped to MobileCLIP's 256×256 input.
+        private static func keyframes(_ video: PHAsset) async -> FrameResult {
+            // Cheap duration check before touching resources or the network.
+            guard video.duration.isFinite, video.duration >= CameraRollIndexer.minimumDurationSeconds else {
                 return .filtered
             }
-            guard video.duration.isFinite, video.duration > 0 else { return .unavailable }
+            let filename = PHAssetResource.assetResources(for: video).first?.originalFilename
+            if CameraRollIndexer.isUndeniableJunk(durationSeconds: video.duration, originalFilename: filename) {
+                return .filtered
+            }
             let source: AVAsset? = await withCheckedContinuation { continuation in
                 let options = PHVideoRequestOptions()
-                options.deliveryMode = requireCameraMetadata ? .highQualityFormat : .fastFormat
-                if requireCameraMetadata { options.version = .original }
+                options.deliveryMode = .fastFormat
                 options.isNetworkAccessAllowed = true
                 PHImageManager.default().requestAVAsset(forVideo: video, options: options) { asset, _, _ in
                     continuation.resume(returning: asset)
                 }
             }
             guard let source else { return .unavailable }
-            if requireCameraMetadata {
-                do {
-                    let metadata = try await source.load(.commonMetadata)
-                    var hasMake = false
-                    for item in metadata where item.identifier == .commonIdentifierMake {
-                        if let make = try await item.load(.stringValue),
-                           !make.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            hasMake = true
-                            break
-                        }
-                    }
-                    guard hasMake else { return .filtered }
-                    if cached { return .verifiedCache }
-                } catch {
-                    return .unavailable
-                }
+            let durationMs = Int(video.duration * 1000)
+            let decoded = await KeyframeSampling.frames(
+                of: source,
+                atMs: KeyframeSampling.times(durationMs: durationMs),
+                maximumSize: CGSize(width: 512, height: 512)
+            )
+            let frames = decoded.compactMap { frame -> Keyframe? in
+                guard let image = FrameImaging.aspectFill(frame.image, to: CGSize(width: 256, height: 256))
+                else { return nil }
+                return Keyframe(image: image, timeMs: frame.timeMs)
             }
-            let generator = AVAssetImageGenerator(asset: source)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 256, height: 256)
-            generator.requestedTimeToleranceBefore = .zero
-            generator.requestedTimeToleranceAfter = .zero
-            let time = CMTime(seconds: video.duration / 2, preferredTimescale: 600)
-            guard let (image, _) = try? await generator.image(at: time) else { return .unavailable }
-            return autoreleasepool {
-                guard let context = CGContext(
-                    data: nil, width: 256, height: 256, bitsPerComponent: 8, bytesPerRow: 0,
-                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-                ) else { return .unavailable }
-                let scale = 256 / CGFloat(min(image.width, image.height))
-                let width = CGFloat(image.width) * scale
-                let height = CGFloat(image.height) * scale
-                context.draw(image, in: CGRect(x: (256 - width) / 2, y: (256 - height) / 2,
-                                               width: width, height: height))
-                guard let frame = context.makeImage() else { return .unavailable }
-                return .frame(frame)
-            }
+            return frames.isEmpty ? .unavailable : .frames(frames)
         }
     }
 }
