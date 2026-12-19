@@ -1,5 +1,28 @@
 import Foundation
 
+struct CloneCreatorResponse: Decodable, Sendable {
+    struct Breakdown: Decodable, Sendable {
+        let videosAnalyzed: Int
+        let totalCuts: Int
+        let hookCutCadenceSec: Double
+        let avgCutCadenceSec: Double
+        let maxPauseMs: Int
+        let styleSummary: String
+
+        enum CodingKeys: String, CodingKey {
+            case videosAnalyzed = "videos_analyzed"
+            case totalCuts = "total_cuts"
+            case hookCutCadenceSec = "hook_cut_cadence_sec"
+            case avgCutCadenceSec = "avg_cut_cadence_sec"
+            case maxPauseMs = "max_pause_ms"
+            case styleSummary = "style_summary"
+        }
+    }
+
+    let dna: CreatorDNA
+    let breakdown: Breakdown
+}
+
 /// Async client for the CutRoll v2 endpoints (director, creator DNA,
 /// templates). Inject a `URLSession` to stub the network in tests.
 public struct CutRollV2Client: Sendable {
@@ -44,6 +67,51 @@ public struct CutRollV2Client: Sendable {
     public func analyzeProfile(_ request: AnalyzeProfileRequest) async throws -> AnalyzeProfileResponse {
         try await send(makeRequest(path: "v2/profile/analyze", method: "POST", body: request,
                                    timeout: Self.analyzeTimeout))
+    }
+
+    func cloneCreator(tiktokInput: String) async throws -> CloneCreatorResponse {
+        try await send(makeRequest(path: "v2/dna/analyze", method: "POST",
+                                   body: ["tiktok_input": tiktokInput], timeout: 210))
+    }
+
+    func cloneCreator(files: [URL]) async throws -> CloneCreatorResponse {
+        guard (1...3).contains(files.count) else { throw CutError.message("Choose 1–3 videos.") }
+        let boundary = UUID().uuidString
+        var request = try makeRequest(path: "v2/dna/analyze", method: "POST", timeout: 210)
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        // Stream to disk so three large Photos videos never sit in memory together.
+        let body = FileManager.default.temporaryDirectory.appendingPathComponent(boundary)
+        defer { try? FileManager.default.removeItem(at: body) }
+        try Self.writeMultipart(files, to: body, boundary: boundary)
+        return try await send(request, upload: body)
+    }
+
+    private static func writeMultipart(_ files: [URL], to body: URL, boundary: String) throws {
+        try Data().write(to: body)
+        let output = try FileHandle(forWritingTo: body)
+        defer { try? output.close() }
+        for (index, url) in files.enumerated() {
+            let ext = url.pathExtension.lowercased()
+            guard ["mov", "mp4"].contains(ext) else {
+                throw CutError.message("Choose an MP4 or MOV from Photos.")
+            }
+            let type = ext == "mov" ? "video/quicktime" : "video/mp4"
+            let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"files\"; "
+                + "filename=\"reference-\(index).\(ext)\"\r\nContent-Type: \(type)\r\n\r\n"
+            try output.write(contentsOf: Data(header.utf8))
+            let input = try FileHandle(forReadingFrom: url)
+            defer { try? input.close() }
+            guard try input.seekToEnd() <= 100 * 1024 * 1024 else {
+                throw CutError.message("Choose videos under 100 MB each, or trim them in Photos.")
+            }
+            try input.seek(toOffset: 0)
+            while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                try Task.checkCancellation()
+                try output.write(contentsOf: chunk)
+            }
+            try output.write(contentsOf: Data("\r\n".utf8))
+        }
+        try output.write(contentsOf: Data("--\(boundary)--\r\n".utf8))
     }
 
     /// Replace a previously learned profile when the creator chooses a new starter.
@@ -109,10 +177,14 @@ public struct CutRollV2Client: Sendable {
         return request
     }
 
-    private func send<Response: Decodable>(_ request: URLRequest) async throws -> Response {
+    private func send<Response: Decodable>(_ request: URLRequest, upload: URL? = nil) async throws -> Response {
         let result: (Data, URLResponse)
         do {
-            result = try await session.data(for: request)
+            if let upload {
+                result = try await session.upload(for: request, fromFile: upload)
+            } else {
+                result = try await session.data(for: request)
+            }
         } catch let error as URLError {
             switch error.code {
             case .timedOut: throw ClientError.timeout

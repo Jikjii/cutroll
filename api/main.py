@@ -11,6 +11,7 @@ if not __package__:  # Render runs uvicorn main:app from api/.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from api.director_router import router as director_router
+from api.dna.router import router as dna_router
 from api.personalization_router import router as personalization_router
 from api.schemas import EDLClause, EDLRequest, EDLResponse, WordToken
 
@@ -20,6 +21,7 @@ MODEL_NAME = os.getenv("EDL_MODEL", "gemini-3.5-flash-lite")
 
 app.state.director_client = client
 app.include_router(director_router)
+app.include_router(dna_router)
 app.include_router(personalization_router)
 
 

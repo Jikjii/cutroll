@@ -20,6 +20,7 @@ struct OneTapCaptureView: View {
     @State private var cameraReady = false
     @State private var take: DirectedTake?
     @State private var showStyle = false
+    @State private var showClone = false
     @State private var pickedVideo: PhotosPickerItem?
     @State private var busy = false
     @State private var pipeline: Task<Void, Never>?
@@ -50,7 +51,15 @@ struct OneTapCaptureView: View {
                 background
                 VStack(spacing: 18) {
                     indexChip
-                    styleMenu
+                    HStack(spacing: 8) {
+                        styleMenu
+                        Button("Clone a Creator", systemImage: "plus") { showClone = true }
+                            .font(.subheadline.bold())
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .layoutPriority(1)
+                    }
+                    .disabled(busy || isRecording || director.isWorking)
                     pills
                     Spacer()
                     if director.isWorking {
@@ -74,6 +83,9 @@ struct OneTapCaptureView: View {
             }
             .sheet(isPresented: $showStyle) {
                 CreatorDNASheet(director: director)
+            }
+            .sheet(isPresented: $showClone) {
+                CloneCreatorSheet(store: store, client: director.client)
             }
             .task {
                 library.start()
@@ -131,7 +143,7 @@ struct OneTapCaptureView: View {
 
     private var styleMenu: some View {
         Menu {
-            ForEach(CreatorDNA.retentionPresets) { preset in
+            ForEach(store.capturePresets) { preset in
                 Button {
                     store.selectPreset(preset)
                 } label: {
@@ -143,11 +155,17 @@ struct OneTapCaptureView: View {
                 }
             }
             Divider()
+            if !store.clones.isEmpty {
+                Menu("Delete a clone", systemImage: "trash") {
+                    ForEach(store.clones) { clone in
+                        Button(clone.name, role: .destructive) { store.deleteClone(clone) }
+                    }
+                }
+            }
             Button("More styles", systemImage: "paintpalette") { showStyle = true }
         } label: {
             HUDPill(icon: "slider.horizontal.3", text: CreatorDNASheet.title(for: store.activeDNA ?? .shopUGC))
         }
-        .disabled(busy || isRecording || director.isWorking)
     }
 
     private var pills: some View {

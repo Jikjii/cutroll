@@ -24,6 +24,7 @@ public final class CreatorDNAStore {
         var profileId: String
         var activeDNA: CreatorDNA?
         var pendingPreset: Bool?
+        var clones: [CreatorDNA]?
         var templates: [TemplateBlueprint]
         var presets: [CreatorDNA]
         var defaults: OneTapDefaults
@@ -35,6 +36,8 @@ public final class CreatorDNAStore {
     public private(set) var activeDNA: CreatorDNA?
     public private(set) var templates: [TemplateBlueprint]
     public private(set) var presets: [CreatorDNA]
+    public private(set) var clones: [CreatorDNA]
+    var capturePresets: [CreatorDNA] { CreatorDNA.retentionPresets + clones }
     public private(set) var templatesFetchedAt: Date?
     public private(set) var defaults: OneTapDefaults
     /// Last persistence error, if any (the store keeps working in memory).
@@ -53,6 +56,7 @@ public final class CreatorDNAStore {
         profileId = installID
         activeDNA = snapshot?.activeDNA ?? CreatorDNA.shopUGC.reassigned(to: installID)
         pendingPreset = snapshot?.pendingPreset ?? false
+        clones = snapshot?.clones ?? []
         templates = snapshot?.templates ?? []
         presets = snapshot?.presets ?? []
         defaults = snapshot?.defaults ?? OneTapDefaults()
@@ -95,6 +99,22 @@ public final class CreatorDNAStore {
         pendingPreset = true
         presetUpload = nil
         persist()
+    }
+
+    func saveClone(_ dna: CreatorDNA) {
+        clones.removeAll { $0.id == dna.id }
+        clones.insert(dna, at: 0)
+        selectPreset(dna)
+    }
+
+    func deleteClone(_ dna: CreatorDNA) {
+        guard let index = clones.firstIndex(where: { $0.id == dna.id }) else { return }
+        clones.remove(at: index)
+        if activeDNA?.id == dna.id {
+            selectPreset(.shopUGC)
+        } else {
+            persist()
+        }
     }
 
     func syncPreset(using client: CutRollV2Client) async throws {
@@ -167,6 +187,7 @@ public final class CreatorDNAStore {
         presetUpload = nil
         templates = []
         presets = []
+        clones = []
         templatesFetchedAt = nil
         defaults = OneTapDefaults()
         persist()
@@ -174,7 +195,8 @@ public final class CreatorDNAStore {
 
     private func persist() {
         let snapshot = Snapshot(
-            profileId: profileId, activeDNA: activeDNA, pendingPreset: pendingPreset, templates: templates,
+            profileId: profileId, activeDNA: activeDNA, pendingPreset: pendingPreset, clones: clones,
+            templates: templates,
             presets: presets, defaults: defaults, templatesFetchedAt: templatesFetchedAt
         )
         do {
