@@ -21,6 +21,12 @@ struct CloneCreatorResponse: Decodable, Sendable {
 
     let dna: CreatorDNA
     let breakdown: Breakdown
+    let cacheHit: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case dna, breakdown
+        case cacheHit = "cache_hit"
+    }
 }
 
 /// Async client for the CutRoll v2 endpoints (director, creator DNA,

@@ -1,63 +1,14 @@
-"""Bounded reference ingest and deterministic FFmpeg measurements."""
+"""Deterministic FFmpeg measurements."""
 
 import json
-import os
 import re
-import signal
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import HTTPException
 
 MAX_SECONDS = 60
-DOWNLOAD_ERROR = (
-    "TikTok blocked the request or the videos are unavailable. "
-    "Save a TikTok as an .mp4 and import it from Photos."
-)
-HANDLE = r"@[a-zA-Z0-9_.]{1,24}"
-
-
-def tiktok_source(value: str) -> tuple[str, str | None]:
-    value = value.strip()
-    if re.fullmatch(HANDLE, value):
-        return "https://www.tiktok.com/" + value, value
-    # Rebuild canonical URLs without tracking parameters, credentials or ports.
-    url = re.split(r"[?#]", value)[0].rstrip("/")
-    match = re.fullmatch(
-        rf"https://(?:www\.|m\.)?tiktok\.com/({HANDLE})(/video/[0-9]+)?", url
-    )
-    if match:
-        return "https://www.tiktok.com/" + match[1] + (match[2] or ""), match[1]
-    if re.fullmatch(r"https://(?:(?:vm|vt)\.tiktok\.com/|www\.tiktok\.com/t/)\w+", url):
-        return url + "/", None
-    raise HTTPException(422, "Paste a TikTok @handle or a TikTok video link.")
-
-
-def download(url: str, directory: Path) -> list[Path]:
-    args = [
-        sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-cache-dir", "--quiet",
-        "--socket-timeout", "6", "--retries", "0", "--extractor-retries", "0",
-        "--playlist-end", "3", "--lazy-playlist", "--download-sections", f"*0-{MAX_SECONDS}",
-        "--format", "best[ext=mp4][height<=480]/worst[ext=mp4]",
-        "--output", "%(autonumber)s.%(ext)s", "--", url,
-    ]
-    # yt-dlp spawns ffmpeg to fetch a time range. Kill the process group on Render.
-    with subprocess.Popen(args, cwd=directory, start_new_session=os.name == "posix",
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
-        try:
-            status = process.wait(timeout=30)
-        except subprocess.TimeoutExpired as exc:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-            raise HTTPException(422, DOWNLOAD_ERROR) from exc
-    paths = sorted(directory.glob("*.mp4"))[:3]
-    if status or not paths:
-        raise HTTPException(422, DOWNLOAD_ERROR)
-    return paths
 
 
 @dataclass

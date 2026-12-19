@@ -136,6 +136,7 @@ class Breakdown(Pacing):
 class DNAAnalysis(BaseModel):
     dna: CreatorDNA
     breakdown: Breakdown
+    cache_hit: bool = False
 
 
 def pacing(clips: list[Clip]) -> Pacing:

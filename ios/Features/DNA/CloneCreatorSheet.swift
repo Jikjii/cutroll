@@ -84,7 +84,17 @@ struct CloneCreatorSheet: View {
         let stats = response.breakdown
         let dna = response.dna
         return VStack(alignment: .leading, spacing: 16) {
-            Text("DNA Breakdown").font(.title2.bold())
+            HStack {
+                Text("DNA Breakdown").font(.title2.bold())
+                if response.cacheHit == true {
+                    Label("Instant match", systemImage: "bolt.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.thinMaterial, in: Capsule())
+                }
+            }
             VStack(alignment: .leading, spacing: 12) {
                 Text(dna.name).font(.headline)
                 Text("^[\(stats.videosAnalyzed) video](inflect: true) · ^[\(stats.totalCuts) cut](inflect: true)")

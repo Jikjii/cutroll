@@ -2,9 +2,11 @@ import XCTest
 @testable import CutRoll
 
 final class CloneCreatorTests: XCTestCase {
-    private func response() throws -> CloneCreatorResponse {
+    private func response(cacheHit: Bool? = nil) throws -> CloneCreatorResponse {
+        let cacheField = cacheHit.map { "\"cache_hit\": \($0)," } ?? ""
         let json = """
         {
+          \(cacheField)
           "dna": {
             "id": "clone-123", "name": "@creator", "max_pause_ms": 175,
             "hook_cut_cadence_sec": 1.25, "target_cut_cadence_sec": 2.5,
@@ -20,6 +22,12 @@ final class CloneCreatorTests: XCTestCase {
         }
         """
         return try JSONDecoder().decode(CloneCreatorResponse.self, from: Data(json.utf8))
+    }
+
+    func testCacheHitIsOptional() throws {
+        XCTAssertNil(try response().cacheHit)
+        XCTAssertEqual(try response(cacheHit: true).cacheHit, true)
+        XCTAssertEqual(try response(cacheHit: false).cacheHit, false)
     }
 
     func testCloneCreatorSheetResponse() throws {

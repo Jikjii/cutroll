@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.director.models import CreatorDNA
-from api.dna import analyzer, media
+from api.dna import analyzer, cache, ingest, media
 
 ENDPOINT = "/v2/dna/analyze"
 LOG = """
@@ -47,6 +47,9 @@ def test_pooled_pacing_and_short_clip_fallback():
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
+    for variable in ("DATABASE_URL", "ENSEMBLEDATA_API_TOKEN", "APIFY_API_TOKEN"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(cache, "SQLITE_PATH", tmp_path / "cache.sqlite3")
     monkeypatch.setenv("GEMINI_API_KEY", "test")
     monkeypatch.setenv("CUTROLL_DB_PATH", str(tmp_path / "dna.db"))
     from api.main import app
@@ -116,7 +119,7 @@ def test_download_timeout(client, monkeypatch):
     process.wait.side_effect = subprocess.TimeoutExpired("yt-dlp", 30)
     monkeypatch.setattr(subprocess, "Popen", popen)
     kill_group = MagicMock()
-    monkeypatch.setattr(media.os, "killpg", kill_group, raising=False)
+    monkeypatch.setattr(ingest.os, "killpg", kill_group, raising=False)
     response = session.post(ENDPOINT, json={"tiktok_input": "https://vm.tiktok.com/abc/"})
     assert response.status_code == 422 and "Photos" in response.json()["detail"]
     assert process.kill.called or kill_group.called
