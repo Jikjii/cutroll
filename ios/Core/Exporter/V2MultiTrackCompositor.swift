@@ -245,7 +245,34 @@ enum V2MultiTrackCompositor {
         return sources
     }
 
+    struct PinnedShot {
+        let index: Int
+        let window: V2TimelineMath.Window
+    }
+
+    /// Partition the edited clock independently of clause boundaries, omitted beats
+    /// and the director's stock suggestions. Resume each clip on its next turn.
+    static func pinnedShots(durations: [Int], bodyMs: Int, introMs: Int, dna: CreatorDNA?) -> [PinnedShot] {
+        guard !durations.isEmpty else { return [] }
+        var shots: [PinnedShot] = []
+        var offsets = Array(repeating: 0, count: durations.count)
+        var cursor = 0
+        while cursor < bodyMs {
+            let seconds = cursor < 3_000 ? (dna?.hookCutCadenceSec ?? 2) : (dna?.targetCutCadenceSec ?? 2.4)
+            let duration = min(bodyMs - cursor, Int((min(30, max(0.5, seconds)) * 1000).rounded()))
+            let index = shots.count % durations.count
+            if offsets[index] + duration > durations[index] { offsets[index] = 0 }
+            let window = Window(start: introMs + cursor, end: introMs + cursor + duration,
+                                sourceStart: offsets[index], beat: nil, text: "")
+            shots.append(PinnedShot(index: index, window: window))
+            offsets[index] += duration
+            cursor += duration
+        }
+        return shots
+    }
+
     static func export(plan: DirectResponse, voiceoverURL: URL, talkingHeadURL: URL?,
+                       pinnedURLs: [URL] = [],
                        dna: CreatorDNA?, words: [WordToken], files: [String: URL],
                        progress: (@Sendable (Double) -> Void)?) async throws -> URL {
         let voice = AVURLAsset(url: voiceoverURL)
@@ -262,7 +289,16 @@ enum V2MultiTrackCompositor {
         }
         let kept = V2TimelineMath.segments(plan.clauses, durationMs: limit)
         guard let bodyMs = kept.last?.compEndMs else { throw VideoExporterError.emptyPlan }
-        let head = await Clip.load(AVURLAsset(url: talkingHeadURL ?? voiceoverURL))
+        var pinned: [Clip] = []
+        for url in pinnedURLs {
+            try Task.checkCancellation()
+            guard let clip = await Clip.load(AVURLAsset(url: url)) else {
+                throw VideoExporterError.compositionFailed("An imported clip is unavailable. Please select it again.")
+            }
+            pinned.append(clip)
+        }
+        let durations = pinned.map { VideoExporter.ms($0.range.duration) }
+        let head = pinned.isEmpty ? await Clip.load(AVURLAsset(url: talkingHeadURL ?? voiceoverURL)) : nil
         let composition = AVMutableComposition()
         let base = try track(.video, in: composition)
         let foreground = try track(.video, in: composition)
@@ -275,9 +311,11 @@ enum V2MultiTrackCompositor {
         var introMs = 0
         if let dna, dna.signatureIntro.enabled, dna.signatureIntro.type == .rapidMontage {
             let original = V2TimelineMath.windows(plan.beats, segments: kept)
-            resolved = try await introSources(original, head: head, files: files)
-            var roll: [Clip] = []
-            var matches: [Range<Int>] = []
+            if pinned.isEmpty {
+                resolved = try await introSources(original, head: head, files: files)
+            }
+            var roll = pinned
+            var matches = durations.map { 0..<$0 }
             for index in resolved.keys.sorted() {
                 guard case let .clip(clip, offset)? = resolved[index] else { continue }
                 let length = VideoExporter.ms(clip.range.duration)
@@ -316,7 +354,18 @@ enum V2MultiTrackCompositor {
         let windows = V2TimelineMath.windows(plan.beats, segments: segments)
         let mix = try await audio(source, segments: segments, windows: windows, in: composition, total: total,
                                   loopCrossfadeMs: introMs == 0 ? plan.loopCrossfadeMs : 0)
-        for (index, window) in windows.enumerated() {
+        let shots = pinnedShots(durations: durations, bodyMs: bodyMs, introMs: introMs, dna: dna)
+        for (index, shot) in shots.enumerated() {
+            try Task.checkCancellation()
+            let window = shot.window
+            // Insertion failures must surface, never silently substitute a black frame.
+            let placed = try pinned[shot.index].insert(into: base, window: window, offset: window.sourceStart,
+                                                       rect: V2TimelineMath.canvas, motion: .none)
+            scenes.append(Scene(range: VideoExporter.range(window.start, window.end), placements: [placed]))
+            progress?(0.1 + 0.25 * Double(index + 1) / Double(shots.count))
+        }
+        let unpinnedWindows = pinned.isEmpty ? windows : []
+        for (index, window) in unpinnedWindows.enumerated() {
             try Task.checkCancellation()
             let beat = window.beat
             let layout = beat?.layout ?? .fullscreen

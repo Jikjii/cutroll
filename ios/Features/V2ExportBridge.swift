@@ -8,10 +8,12 @@ public protocol V2ExportBridge: Sendable {
     /// - Parameters:
     ///   - voiceoverURL: The voice recording (Voiceover mode).
     ///   - talkingHeadURL: The camera recording (Talking Head mode).
+    ///   - pinnedURLs: Ordered local videos that exclusively cover the voiceover.
     func exportVideo(
         plan: DirectResponse,
         voiceoverURL: URL?,
         talkingHeadURL: URL?,
+        pinnedURLs: [URL],
         words: [WordToken],
         creatorDNA: CreatorDNA?,
         progress: (@Sendable (Double) -> Void)?
@@ -46,6 +48,7 @@ public struct PlaceholderV2ExportBridge: V2ExportBridge {
         plan: DirectResponse,
         voiceoverURL: URL?,
         talkingHeadURL: URL?,
+        pinnedURLs: [URL] = [],
         words: [WordToken],
         creatorDNA: CreatorDNA?,
         progress: (@Sendable (Double) -> Void)?

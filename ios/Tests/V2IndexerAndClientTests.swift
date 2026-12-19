@@ -231,6 +231,44 @@ final class V2IndexerAndClientTests: XCTestCase {
         XCTAssertNil(json["outputFormat"], "v2 wire keys are snake_case")
     }
 
+    @MainActor
+    func testPinnedVoiceoverDirectsOnlyNarrationAndPassesImportsToPreview() async throws {
+        let directory = try makeTemporaryDirectory()
+        let store = CreatorDNAStore(directory: directory)
+        store.updateDefaults { $0.outputFormat = .carousel; $0.templateId = "slides" }
+        let voice = directory.appending(path: "voice.m4a")
+        let movies = PinnedMovies(["second.mov", "first.mov"].map { directory.appending(path: $0) })
+        let words = [WordToken(id: 0, text: "Coffee", startMs: 0, endMs: 650)]
+        let response = try fixture("direct_response")
+        V2StubURLProtocol.handler = { _, _ in .init(body: response) }
+        let director = OneTapDirector(index: VectorIndex(directory: directory, dimension: 4),
+                                      encoder: MobileCLIPEncoder(directory: directory), store: store,
+                                      client: makeClient(), transcribe: { url in
+            XCTAssertEqual(url, voice)
+            return words
+        })
+        let take = try await director.direct(recording: voice, mode: .voiceoverBRoll, pinned: movies)
+        let sent = try XCTUnwrap(V2StubURLProtocol.captured.last)
+        XCTAssertEqual(sent.request.url?.path, "/v2/direct")
+        let request = try JSONDecoder().decode(DirectRequest.self, from: XCTUnwrap(sent.body))
+        XCTAssertEqual(request.mode, VideoMode.voiceoverBRoll.rawValue)
+        XCTAssertEqual(request.words, words)
+        XCTAssertEqual(request.creatorDNA, store.activeDNA)
+        XCTAssertEqual(request.outputFormat, .video)
+        XCTAssertNil(request.templateId)
+        XCTAssertTrue(request.candidates.isEmpty)
+        XCTAssertFalse(request.allowAIGeneration)
+        XCTAssertEqual(take.voiceoverURL, voice)
+        XCTAssertFalse(take.plan.beats.isEmpty)
+        XCTAssertTrue(take.plan.beats.allSatisfy {
+            $0.source == .cameraRoll && $0.remoteAssetURL == nil && $0.overlay == nil && !take.canSwap($0)
+        })
+        let bridge = PreviewTestBridge()
+        await PreviewRender().render(take, using: bridge, dna: store.activeDNA)
+        let rendered = await bridge.pinned
+        XCTAssertEqual(rendered, movies.urls)
+    }
+
     func testRequestBuilderAppliesPerEndpointTimeouts() throws {
         let client = makeClient()
         let direct = try client.makeRequest(
@@ -860,9 +898,11 @@ final class V2IndexerAndClientTests: XCTestCase {
 
 private actor PreviewTestBridge: V2ExportBridge {
     private(set) var calls = 0
-    func exportVideo(plan: DirectResponse, voiceoverURL: URL?, talkingHeadURL: URL?, words: [WordToken],
+    private(set) var pinned: [URL] = []
+    func exportVideo(plan: DirectResponse, voiceoverURL: URL?, talkingHeadURL: URL?, pinnedURLs: [URL], words: [WordToken],
                      creatorDNA: CreatorDNA?, progress: (@Sendable (Double) -> Void)?) async throws -> URL {
         calls += 1
+        pinned = pinnedURLs
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         try Data("render".utf8).write(to: url)
         progress?(1)

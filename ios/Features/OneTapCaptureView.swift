@@ -21,7 +21,9 @@ struct OneTapCaptureView: View {
     @State private var take: DirectedTake?
     @State private var showStyle = false
     @State private var showClone = false
-    @State private var pickedVideo: PhotosPickerItem?
+    @State private var pickedVideos: [PhotosPickerItem] = []
+    @State private var pinned: PinnedMovies?
+    @State private var selectionCount = 0
     @State private var busy = false
     @State private var pipeline: Task<Void, Never>?
     @State private var errorMessage: String?
@@ -42,15 +44,23 @@ struct OneTapCaptureView: View {
         _director = State(initialValue: OneTapDirector(index: index, encoder: encoder, store: store, client: client))
     }
 
-    private var mode: VideoMode { store.defaults.mode }
+    private var mode: VideoMode { pinned == nil ? store.defaults.mode : .voiceoverBRoll }
     private var isRecording: Bool { voice.isRecording || cameraRecording }
+    private var clipCount: String { selectionCount == 1 ? "1 clip" : "\(selectionCount) clips" }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 background
                 VStack(spacing: 18) {
-                    indexChip
+                    if selectionCount > 0 {
+                        Label("\(clipCount) selected", systemImage: "film.stack")
+                            .font(.caption.bold())
+                            .padding(.vertical, 5).padding(.horizontal, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    } else {
+                        indexChip
+                    }
                     HStack(spacing: 8) {
                         styleMenu
                         Button("Clone a Creator", systemImage: "plus") { showClone = true }
@@ -60,14 +70,25 @@ struct OneTapCaptureView: View {
                             .layoutPriority(1)
                     }
                     .disabled(busy || isRecording || director.isWorking)
-                    pills
+                    if let pinned {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(pinned.urls, id: \.self) { url in
+                                    ImportThumbnail(url: url)
+                                }
+                            }
+                        }
+                    } else {
+                        pills
+                    }
                     Spacer()
                     if director.isWorking {
-                        OneTapProgressHUD(stage: director.stage, detail: director.detail)
+                        OneTapProgressHUD(stage: director.stage, detail: director.detail, pinned: pinned != nil)
                             .transition(.scale.combined(with: .opacity))
                     } else {
-                        Text(isRecording ? "Recording… tap to finish" : "Tap to record")
+                        Text(recordPrompt)
                             .font(.title3.bold())
+                            .multilineTextAlignment(.center)
                             .shadow(radius: 6)
                     }
                     recordButton
@@ -91,16 +112,15 @@ struct OneTapCaptureView: View {
                 library.start()
                 director.refreshCatalog()
             }
-            .task(id: mode) { await updateCamera() }
+            .task(id: mode == .talkingHeadBRoll && take == nil) { await updateCamera() }
             .onChange(of: take) { previous, current in
                 if let previous, current == nil { try? FileManager.default.removeItem(at: previous.recordingURL) }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background, isRecording { stopAndDirect() }
             }
-            .onChange(of: pickedVideo) { _, item in
-                guard let item else { return }
-                importVideo(item)
+            .onChange(of: pickedVideos) { _, items in
+                if !items.isEmpty { importVideos(items) }
             }
             .onDisappear {
                 pipeline?.cancel()
@@ -205,7 +225,14 @@ struct OneTapCaptureView: View {
             }
             .padding(.horizontal, 2)
         }
-        .disabled(isRecording || director.isWorking)
+        .disabled(busy || isRecording || director.isWorking)
+    }
+
+    private var recordPrompt: String {
+        if isRecording { return "Recording… tap to finish" }
+        if !pickedVideos.isEmpty { return "Preparing videos…" }
+        if pinned != nil { return "Record Voiceover over your \(clipCount)" }
+        return "Tap to record"
     }
 
     private var recordButton: some View {
@@ -228,12 +255,20 @@ struct OneTapCaptureView: View {
 
     private var footer: some View {
         VStack(spacing: 8) {
-            if mode == .talkingHeadBRoll {
-                PhotosPicker(selection: $pickedVideo, matching: .videos) {
-                    Label("Import Talking Head from Photos", systemImage: "photo.on.rectangle")
+            if pinned != nil {
+                Button("Clear imported clips", systemImage: "xmark.circle") {
+                    pinned = nil
+                    selectionCount = 0
+                }
+                .font(.footnote.weight(.semibold))
+                .disabled(busy || isRecording || director.isWorking)
+            } else if mode == .talkingHeadBRoll {
+                PhotosPicker(selection: $pickedVideos, maxSelectionCount: 10,
+                             selectionBehavior: .ordered, matching: .videos) {
+                    Label("Import videos from Photos", systemImage: "photo.on.rectangle")
                         .font(.footnote.weight(.semibold))
                 }
-                .disabled(isRecording || director.isWorking)
+                .disabled(busy || isRecording || director.isWorking)
             }
             Text("Your recording stays on this device. The director receives the transcript, timing and framing signals, and reference thumbnails.")
                 .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -262,7 +297,7 @@ struct OneTapCaptureView: View {
     // MARK: - Actions
 
     private func updateCamera() async {
-        guard mode == .talkingHeadBRoll else {
+        guard mode == .talkingHeadBRoll, take == nil else {
             camera.stopPreview()
             cameraReady = false
             return
@@ -314,32 +349,76 @@ struct OneTapCaptureView: View {
         }
     }
 
-    private func importVideo(_ item: PhotosPickerItem) {
+    private func importVideos(_ items: [PhotosPickerItem]) {
         busy = true
-        Task {
-            defer { busy = false; pickedVideo = nil }
+        selectionCount = items.count
+        pipeline = Task {
+            var copies: [URL] = []
+            defer {
+                for url in copies { try? FileManager.default.removeItem(at: url) }
+                pickedVideos = []
+                busy = false
+            }
             do {
-                guard let movie = try await item.loadTransferable(type: V2PickedMovie.self) else {
-                    throw CutError.message("Choose a video that’s available in Photos.")
+                // Transfer sequentially so iCloud download speed cannot change the edit order.
+                for item in items {
+                    try Task.checkCancellation()
+                    guard let movie = try await item.loadTransferable(type: V2PickedMovie.self) else {
+                        throw CutError.message("Choose videos that are available in Photos.")
+                    }
+                    copies.append(movie.url)
                 }
-                run(movie.url, mode: .talkingHeadBRoll)
+                switch try await OneTapDirector.prepareImport(copies) {
+                case .voiceover(let movies):
+                    copies.removeAll()
+                    pinned = movies
+                case .talkingHead(let url):
+                    copies.removeAll { $0 == url }
+                    run(url, mode: .talkingHeadBRoll)
+                }
             } catch {
-                errorMessage = error.localizedDescription
+                selectionCount = 0
+                if !Task.isCancelled { errorMessage = error.localizedDescription }
             }
         }
     }
 
     private func run(_ url: URL, mode: VideoMode) {
-        pipeline?.cancel()
         pipeline = Task {
+            defer { if pinned == nil { selectionCount = 0 } }
             do {
-                take = try await director.direct(recording: url, mode: mode)
+                take = try await director.direct(recording: url, mode: mode, pinned: pinned)
+                pinned = nil
             } catch is CancellationError {
                 try? FileManager.default.removeItem(at: url)
             } catch {
                 try? FileManager.default.removeItem(at: url)
                 if !Task.isCancelled { errorMessage = error.localizedDescription }
             }
+        }
+    }
+}
+
+private struct ImportThumbnail: View {
+    let url: URL
+    @State private var frame: CGImage?
+
+    var body: some View {
+        ZStack {
+            Color.secondary.opacity(0.2)
+            if let frame {
+                Image(decorative: frame, scale: 1).resizable().scaledToFill()
+            } else {
+                Image(systemName: "film")
+            }
+        }
+        .frame(width: 60, height: 84)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .task(id: url) {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.maximumSize = CGSize(width: 320, height: 320)
+            generator.appliesPreferredTrackTransform = true
+            frame = try? await generator.image(at: .zero).image
         }
     }
 }
@@ -367,12 +446,15 @@ struct HUDPill: View {
 struct OneTapProgressHUD: View {
     let stage: OneTapStage
     let detail: String?
+    var pinned = false
 
-    private static let steps: [OneTapStage] = [.listening, .auditing, .directing]
+    private var steps: [OneTapStage] {
+        pinned ? [.listening, .directing] : [.listening, .auditing, .directing]
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(Self.steps, id: \.step) { step in
+            ForEach(steps, id: \.step) { step in
                 HStack(spacing: 10) {
                     ZStack {
                         if step.step < stage.step {

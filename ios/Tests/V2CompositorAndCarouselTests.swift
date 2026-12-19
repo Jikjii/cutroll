@@ -347,7 +347,7 @@ final class V2CompositorAndCarouselTests: XCTestCase {
         let words = [WordToken(id: 0, text: "First", startMs: 10, endMs: 290),
                      WordToken(id: 1, text: "Second", startMs: 510, endMs: 790)]
         let url = try await bridge.exportVideo(plan: plan, voiceoverURL: voice, talkingHeadURL: nil,
-                                               words: words, creatorDNA: nil) { value in
+                                               pinnedURLs: [], words: words, creatorDNA: nil) { value in
             progress.withLock { $0.append(value) }
         }
         defer { try? FileManager.default.removeItem(at: url) }

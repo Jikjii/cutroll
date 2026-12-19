@@ -13,18 +13,19 @@ public actor V2ExportPipeline: V2ExportBridge {
 
     public func exportVideo(
         plan: DirectResponse, voiceoverURL: URL?, talkingHeadURL: URL? = nil,
-        words: [WordToken] = [],
+        pinnedURLs: [URL] = [], words: [WordToken] = [],
         creatorDNA: CreatorDNA? = nil, progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
         // A talking-head take carries its own narration track.
         guard let audioURL = voiceoverURL ?? talkingHeadURL else { throw VideoExporterError.noMediaTracks }
         progress?(0)
-        let files = await cache.prefetch(plan: plan)
+        let files = pinnedURLs.isEmpty ? await cache.prefetch(plan: plan) : [:]
         try Task.checkCancellation()
         progress?(0.1)
         return try await V2MultiTrackCompositor.export(
             plan: plan, voiceoverURL: audioURL, talkingHeadURL: talkingHeadURL,
-            dna: creatorDNA, words: words.isEmpty ? self.words : words, files: files, progress: progress
+            pinnedURLs: pinnedURLs, dna: creatorDNA, words: words.isEmpty ? self.words : words,
+            files: files, progress: progress
         )
     }
 

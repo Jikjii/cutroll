@@ -41,7 +41,7 @@ final class PreviewRender {
         do {
             let url = try await bridge.exportVideo(
                 plan: take.plan, voiceoverURL: take.voiceoverURL, talkingHeadURL: take.talkingHeadURL,
-                words: take.words, creatorDNA: dna
+                pinnedURLs: take.pinned?.urls ?? [], words: take.words, creatorDNA: dna
             ) { [weak self] value in
                 Task { @MainActor in
                     guard let self, self.generation == request else { return }

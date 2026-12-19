@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Observation
 
@@ -27,6 +28,20 @@ enum OneTapStage: Equatable {
     }
 }
 
+/// Keeps the picker's temporary copies alive across voiceover retries and preview renders.
+final class PinnedMovies: Sendable {
+    let urls: [URL]
+    init(_ urls: [URL]) { self.urls = urls }
+    deinit {
+        for url in urls { try? FileManager.default.removeItem(at: url) }
+    }
+}
+
+enum PhotosImport {
+    case talkingHead(URL)
+    case voiceover(PinnedMovies)
+}
+
 /// One directed edit, editable from the Preview screen. Every edit fires a
 /// silent feedback event so the creator's DNA keeps learning.
 @MainActor @Observable
@@ -37,18 +52,25 @@ final class DirectedTake: Hashable {
     let mode: VideoMode
     let words: [WordToken]
     let recordingURL: URL
+    let pinned: PinnedMovies?
     /// Clips the director could see (already ranked), reused for 1-tap swaps.
     let candidates: [CandidateClipInput]
     private(set) var plan: DirectResponse
     private(set) var revision = 0
 
     init(plan: DirectResponse, mode: VideoMode, words: [WordToken], recordingURL: URL,
-         candidates: [CandidateClipInput]) {
+         candidates: [CandidateClipInput], pinned: PinnedMovies? = nil) {
+        self.pinned = pinned
         self.plan = plan
         self.mode = mode
         self.words = words
         self.recordingURL = recordingURL
-        self.candidates = candidates
+        self.candidates = pinned == nil ? candidates : []
+        if pinned != nil {
+            // Preview, feedback and export must agree on the source. Keep the director's
+            // timing, caption corrections and sound cues, discarding external artwork.
+            setBeats(plan.beats.map { $0.baseVisual(.cameraRoll).withOverlay(nil) })
+        }
     }
 
     var voiceoverURL: URL? { mode == .voiceoverBRoll ? recordingURL : nil }
@@ -120,7 +142,11 @@ final class DirectedTake: Hashable {
     private func findBeat(_ id: Int) -> EDLBeat? { plan.beats.first { $0.id == id } }
 
     private func replace(_ beat: EDLBeat) {
-        let beats = plan.beats.map { $0.id == beat.id ? beat : $0 }
+        setBeats(plan.beats.map { $0.id == beat.id ? beat : $0 })
+        revision += 1
+    }
+
+    private func setBeats(_ beats: [EDLBeat]) {
         plan = DirectResponse(
             version: plan.version, outputFormat: plan.outputFormat, templateId: plan.templateId,
             clauses: plan.clauses, beats: beats, carouselSlides: plan.carouselSlides,
@@ -135,7 +161,6 @@ final class DirectedTake: Hashable {
                 estimatedCostUSD: plan.fulfillmentSummary.estimatedCostUSD
             )
         )
-        revision += 1
     }
 }
 
@@ -202,12 +227,88 @@ final class OneTapDirector {
         self.transcribe = transcribe
     }
 
+    /// Input URLs are owned PhotosPicker copies. The caller releases the originals
+    /// after a join, or transfers them to the returned take / pinned selection.
+    nonisolated static func prepareImport(_ urls: [URL]) async throws -> PhotosImport {
+        guard (1...10).contains(urls.count) else { throw CutError.message("Choose 1 to 10 videos.") }
+        let assets = urls.map { AVURLAsset(url: $0) }
+        defer { withExtendedLifetime(assets) {} }
+        var videos: [AVAssetTrack] = []
+        var audio: [[AVAssetTrack]] = []
+        for asset in assets {
+            try Task.checkCancellation()
+            guard let video = try await asset.loadTracks(withMediaType: .video).first else {
+                throw CutError.message("One of the selected videos couldn’t be read.")
+            }
+            videos.append(video)
+            audio.append(try await asset.loadTracks(withMediaType: .audio))
+        }
+        guard audio.contains(where: { !$0.isEmpty }) else { return .voiceover(PinnedMovies(urls)) }
+        if urls.count == 1 { return .talkingHead(urls[0]) }
+
+        // Normalize each clip's orientation separately. All audio lanes share the
+        // video clock, including gaps for silent clips in a mixed selection.
+        let composition = AVMutableComposition()
+        func lane(_ type: AVMediaType) throws -> AVMutableCompositionTrack {
+            guard let track = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)
+            else { throw VideoExporterError.compositionFailed("Couldn’t create import track.") }
+            return track
+        }
+        let picture = try lane(.video)
+        let sound = try (0..<(audio.map(\.count).max() ?? 0)).map { _ in try lane(.audio) }
+        let render = AVMutableVideoComposition()
+        render.renderSize = V2TimelineMath.canvas.size
+        render.frameDuration = CMTime(value: 1, timescale: 30)
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        var cursor = CMTime.zero
+        for index in videos.indices {
+            try Task.checkCancellation()
+            let video = videos[index]
+            let (range, size, transform) = try await video.load(.timeRange, .naturalSize, .preferredTransform)
+            try picture.insertTimeRange(range, of: video, at: cursor)
+            let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: picture)
+            layer.setTransform(ExportTimeline.aspectFillTransform(naturalSize: size, preferredTransform: transform,
+                                                                  renderSize: render.renderSize), at: cursor)
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(start: cursor, duration: range.duration)
+            instruction.layerInstructions = [layer]
+            instructions.append(instruction)
+            for (i, track) in audio[index].enumerated() {
+                let available = try await track.load(.timeRange)
+                let start = CMTimeMaximum(range.start, available.start)
+                let end = CMTimeMinimum(range.end, available.end)
+                if end > start {
+                    let overlap = CMTimeRange(start: start, duration: end - start)
+                    try sound[i].insertTimeRange(overlap, of: track, at: cursor + (start - range.start))
+                }
+            }
+            cursor = cursor + range.duration
+        }
+        render.instructions = instructions
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality)
+        else { throw VideoExporterError.cannotCreateExportSession }
+        session.videoComposition = render
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = sound.map { AVMutableAudioMixInputParameters(track: $0) }
+        session.audioMix = mix
+        let output = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".mov")
+        do {
+            try await session.export(to: output, as: .mov)
+            try Task.checkCancellation()
+            return .talkingHead(output)
+        } catch {
+            try? FileManager.default.removeItem(at: output)
+            throw error
+        }
+    }
+
     /// The whole Stop → Preview pipeline. Throws only when there is nothing to
     /// edit (no speech) or the director is unreachable; a missing camera roll
     /// or MobileCLIP failure just means the director fills shots itself.
-    func direct(recording url: URL, mode: VideoMode) async throws -> DirectedTake {
+    func direct(recording url: URL, mode: VideoMode, pinned: PinnedMovies? = nil) async throws -> DirectedTake {
         defer { stage = .idle; detail = nil }
         let defaults = store.defaults
+        let format: OutputFormat = pinned == nil ? defaults.outputFormat : .video
 
         stage = .listening
         detail = nil
@@ -217,33 +318,37 @@ final class OneTapDirector {
         }
         try Task.checkCancellation()
 
-        stage = .auditing
+        if pinned == nil { stage = .auditing }
         // Talking Head recordings teach CutRoll the creator's face, in parallel.
         let faceManager = face
         let learnsFace = mode == .talkingHeadBRoll
         async let learnedFace = Self.learnFaceIfNeeded(learnsFace, face: faceManager, recording: url)
-        let analyze = learnsFace && defaults.outputFormat == .video
+        let analyze = learnsFace && format == .video
         async let signals: RetentionSignals? = analyze ? await RetentionSignalExtractor.extract(from: url) : nil
-        let shortlisted = await shortlist(for: words)
-        detail = shortlisted.isEmpty
-            ? "No matching clips yet"
-            : "\(shortlisted.count) clips shortlisted"
-        let candidates = await packer.pack(shortlisted)
+        var candidates: [CandidateClipInput] = []
+        if pinned == nil {
+            let shortlisted = await shortlist(for: words)
+            detail = shortlisted.isEmpty
+                ? "No matching clips yet"
+                : "\(shortlisted.count) clips shortlisted"
+            candidates = await packer.pack(shortlisted)
+        }
         _ = await learnedFace
         let retention = await signals
         try Task.checkCancellation()
 
         stage = .directing
-        detail = defaults.outputFormat == .carousel ? "Laying out slides" : "Cutting beats to your voice"
+        detail = format == .carousel ? "Laying out slides" : "Cutting beats to your voice"
         try await store.syncPreset(using: client)
         let request = DirectRequest(
             words: words,
             mode: mode.rawValue,
-            outputFormat: defaults.outputFormat,
-            templateId: defaults.templateId,
+            outputFormat: format,
+            templateId: defaults.outputFormat == format ? defaults.templateId : nil,
             creatorDNA: store.activeDNA,
-            referenceFaceJPEGBase64: face.loadBase64(),
-            candidates: candidates, retentionSignals: retention
+            referenceFaceJPEGBase64: pinned == nil ? face.loadBase64() : nil,
+            candidates: candidates, retentionSignals: retention,
+            allowAIGeneration: pinned == nil ? nil : false
         )
         let response = try await client.direct(request)
         let counts = response.fulfillmentSummary
@@ -251,7 +356,8 @@ final class OneTapDirector {
               + "(camera_roll=\(counts.cameraRollCount), ai_video=\(counts.aiVideoCount), "
               + "stock_video=\(counts.stockCount), meme_clip=\(counts.memeCount), text_card=\(counts.cardCount))")
         try Task.checkCancellation()
-        return DirectedTake(plan: response, mode: mode, words: words, recordingURL: url, candidates: candidates)
+        return DirectedTake(plan: response, mode: mode, words: words, recordingURL: url,
+                            candidates: candidates, pinned: pinned)
     }
 
     private nonisolated static func learnFaceIfNeeded(
