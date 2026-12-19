@@ -29,6 +29,9 @@ gaps or overlaps. During the first 3 seconds use hook_cut_cadence_sec, then targ
 Always supply cleaned_text with exactly this beat's kept spoken copy. Fix obvious
 ASR homophones, numbers and punctuation ("152nd" -> "15-second", "12 U's burrow"
 -> "12 views, bro") without rewriting the speaker or adding new claims.
+Follow the selected_format_id's title and vibe when supplied. For an enabled cold_open,
+lead with an attention-grabbing visual teaser from matching footage. A rapid_montage
+is added by the exporter, so do not add it to the beats.
 Use creator_dna pacing, humor_style and meme_density
 for reactions, overlay_frequency for emphasis. Respect avoid_tags and preferred_sources.
 Follow the active TemplateBlueprint slots in order, including role, timing, layout,

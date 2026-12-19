@@ -64,7 +64,11 @@ def get(key: str) -> DNAAnalysis | None:
             "WHERE cache_key = %s AND expires_at > %s", (key, _now().isoformat(" ")),
         )
         if row:
-            return DNAAnalysis(dna=CreatorDNA.model_validate_json(row[0]),
+            dna = CreatorDNA.model_validate_json(row[0])
+            # Pre-format cache entries need one fresh scan, even within their TTL.
+            if "formats" not in dna.model_fields_set:
+                return None
+            return DNAAnalysis(dna=dna,
                                breakdown=Breakdown.model_validate_json(row[1]), cache_hit=True)
     except Exception as exc:
         # Unavailable storage or a stale schema must not disable the analyzer.

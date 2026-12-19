@@ -29,5 +29,16 @@
     "flashing",
     "pranks"
   ],
-  "version": 4
+  "version": 4,
+  "avatar_url": null,
+  "formats": [],
+  "selected_format_id": null,
+  "signature_intro": {
+    "enabled": false,
+    "type": "none",
+    "label": "",
+    "title_text": "",
+    "clip_count": 8,
+    "clip_duration_ms": 550
+  }
 }

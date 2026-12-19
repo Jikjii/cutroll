@@ -70,10 +70,15 @@ enum V2MultiTrackCompositor {
 
         func insert(into destination: AVMutableCompositionTrack, window: Window, offset: Int,
                     rect: CGRect, motion: CameraMotion, visualSource: BeatSource? = nil,
-                    eyeAnchor: EyeAnchor? = nil, zoomScale: Double = 1.12) throws -> Placement {
-            let source = ExportTimeline.brollSourceRange(requestedStartMs: offset, windowMs: window.duration,
-                                                         assetDurationMs: VideoExporter.ms(range.duration))
-            let selection = CMTimeRange(start: range.start + VideoExporter.time(source.startMs),
+                    eyeAnchor: EyeAnchor? = nil, zoomScale: Double = 1.12,
+                    availableMs: Int? = nil) throws -> Placement {
+            let duration = VideoExporter.ms(range.duration)
+            let source = ExportTimeline.brollSourceRange(
+                requestedStartMs: availableMs == nil ? offset : 0, windowMs: window.duration,
+                assetDurationMs: availableMs ?? duration
+            )
+            let start = source.startMs + (availableMs == nil ? 0 : offset)
+            let selection = CMTimeRange(start: range.start + VideoExporter.time(start),
                                         duration: VideoExporter.time(source.durationMs))
             let at = VideoExporter.time(window.start)
             try destination.insertTimeRange(selection, of: track, at: at)
@@ -229,6 +234,17 @@ enum V2MultiTrackCompositor {
         return mix
     }
 
+    private static func introSources(_ windows: [Window], head: Clip?, files: [String: URL]) async throws
+        -> [Int: Visual] {
+        var sources = [Int: Visual]()
+        for (index, window) in windows.enumerated() where window.beat?.source == .cameraRoll {
+            try Task.checkCancellation()
+            guard V2MediaFrames.photoAsset(window.beat?.assetLocalIdentifier)?.mediaType == .video else { continue }
+            sources[index] = await resolve(window, head: head, files: files)
+        }
+        return sources
+    }
+
     static func export(plan: DirectResponse, voiceoverURL: URL, talkingHeadURL: URL?,
                        dna: CreatorDNA?, words: [WordToken], files: [String: URL],
                        progress: (@Sendable (Double) -> Void)?) async throws -> URL {
@@ -244,13 +260,10 @@ enum V2MultiTrackCompositor {
                 limit = min(limit, wordEnd)
             }
         }
-        let segments = V2TimelineMath.segments(plan.clauses, durationMs: limit)
-        guard let total = segments.last?.compEndMs else { throw VideoExporterError.emptyPlan }
-        let windows = V2TimelineMath.windows(plan.beats, segments: segments)
-        let composition = AVMutableComposition()
-        let mix = try await audio(source, segments: segments, windows: windows, in: composition, total: total,
-                                  loopCrossfadeMs: plan.loopCrossfadeMs)
+        let kept = V2TimelineMath.segments(plan.clauses, durationMs: limit)
+        guard let bodyMs = kept.last?.compEndMs else { throw VideoExporterError.emptyPlan }
         let head = await Clip.load(AVURLAsset(url: talkingHeadURL ?? voiceoverURL))
+        let composition = AVMutableComposition()
         let base = try track(.video, in: composition)
         let foreground = try track(.video, in: composition)
         let art = V2Artwork(dna)
@@ -258,12 +271,62 @@ enum V2MultiTrackCompositor {
         var scenes: [Scene] = []
         var backgrounds: [Item] = []
         var overlays: [Item] = []
+        var resolved = [Int: Visual]()
+        var introMs = 0
+        if let dna, dna.signatureIntro.enabled, dna.signatureIntro.type == .rapidMontage {
+            let original = V2TimelineMath.windows(plan.beats, segments: kept)
+            resolved = try await introSources(original, head: head, files: files)
+            var roll: [Clip] = []
+            var matches: [Range<Int>] = []
+            for index in resolved.keys.sorted() {
+                guard case let .clip(clip, offset)? = resolved[index] else { continue }
+                let length = VideoExporter.ms(clip.range.duration)
+                let selection = ExportTimeline.brollSourceRange(requestedStartMs: offset,
+                                                               windowMs: original[index].duration,
+                                                               assetDurationMs: length)
+                roll.append(clip)
+                matches.append(selection.startMs..<(selection.startMs + selection.durationMs))
+            }
+            // Use kept source ranges only. Short takes stretch within their own
+            // boundaries so a discarded retake cannot leak into the intro.
+            let speech = kept.compactMap { segment -> Range<Int>? in
+                guard let head else { return nil }
+                let origin = VideoExporter.ms(head.range.start)
+                let start = max(0, segment.sourceStartMs - origin)
+                let end = min(VideoExporter.ms(head.range.duration), segment.sourceEndMs - origin)
+                return start < end ? start..<end : nil
+            }
+            let shots = V2TimelineMath.montage(dna.signatureIntro, head: speech, roll: matches)
+            for shot in shots {
+                let window = shot.window
+                guard let clip = shot.rollIndex.map({ roll[$0] }) ?? head else { continue }
+                let placed = try clip.insert(into: base, window: window, offset: window.sourceStart,
+                                             rect: V2TimelineMath.canvas, motion: .none, availableMs: shot.availableMs)
+                scenes.append(Scene(range: VideoExporter.range(window.start, window.end), placements: [placed]))
+            }
+            introMs = shots.last?.window.end ?? 0
+            let title = dna.signatureIntro.titleText.trimmingCharacters(in: .whitespacesAndNewlines)
+            overlays += V2OverlayLayerBuilder.typedTitle(title.isEmpty ? dna.selectedFormat?.title ?? "" : title,
+                                                         durationMs: introMs)
+        }
+        // Shift the edited clock once. Source timestamps, clip offsets and word
+        // timing remain unchanged. The opening consonant now belongs to beat 1.
+        let segments = V2TimelineMath.delayed(kept, by: introMs)
+        let total = bodyMs + introMs
+        let windows = V2TimelineMath.windows(plan.beats, segments: segments)
+        let mix = try await audio(source, segments: segments, windows: windows, in: composition, total: total,
+                                  loopCrossfadeMs: introMs == 0 ? plan.loopCrossfadeMs : 0)
         for (index, window) in windows.enumerated() {
             try Task.checkCancellation()
             let beat = window.beat
             let layout = beat?.layout ?? .fullscreen
             let rects = V2TimelineMath.rects(layout)
-            let visual = await resolve(window, head: head, files: files)
+            let visual: Visual
+            if let cached = resolved[index] {
+                visual = cached
+            } else {
+                visual = await resolve(window, head: head, files: files)
+            }
             var layers: [Placement] = []
             var fallback = true
             if layout != .fullscreen, let head {

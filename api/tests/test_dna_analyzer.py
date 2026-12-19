@@ -55,6 +55,9 @@ def client(monkeypatch, tmp_path):
     from api.main import app
 
     def ffmpeg(args, **kwargs):
+        if "yt_dlp" in args:
+            assert "--skip-download" in args and "--flat-playlist" in args
+            return subprocess.CompletedProcess(args, 0, b"")
         assert kwargs["timeout"] <= 25
         if args[0] == "ffprobe":
             assert Path(args[-1]).read_bytes() == b"video"

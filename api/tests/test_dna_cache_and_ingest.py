@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import AsyncClient
 
-from api.dna import analyzer, cache, router
+from api.dna import analyzer, cache, ingest, router
 
 ENDPOINT = "/v2/dna/analyze"
 VIDEO = "https://www.tiktok.com/@creator/video/123"
@@ -35,6 +35,9 @@ def client(tmp_path, monkeypatch, caplog):
         return process
 
     def ffmpeg(args, **kwargs):
+        if "yt_dlp" in args:
+            assert "--skip-download" in args and "--flat-playlist" in args
+            return subprocess.CompletedProcess(args, 0, b"")
         if args[0] == "ffprobe":
             return subprocess.CompletedProcess(args, 0, b'{"streams":[{"duration":"9"}]}')
         assert args[0] == "ffmpeg"
@@ -102,6 +105,7 @@ def test_bypass_replaces_entry(client, monkeypatch, refresh):
 def test_upload_never_touches_cache(client, caplog):
     response = client.post(ENDPOINT, files={"files": ("saved.mp4", b"video")})
     assert response.json()["cache_hit"] is False
+    assert response.json()["dna"]["avatar_url"] is None
     assert "path=upload" in caplog.text
     assert not cache.SQLITE_PATH.exists()
     subprocess.Popen.assert_not_called()
@@ -128,7 +132,7 @@ def test_provider_primary(client, monkeypatch, caplog, provider, source):
         durations = [60, 61, 1, 2, 3, 4] if source.startswith("@") else [1]
         if provider == "ensembledata":
             assert request.url.params["token"] == "test-token"
-            if source.startswith("@"):
+            if request.url.path.endswith("user/posts"):
                 assert request.url.path == "/apis/tt/user/posts"
                 assert request.url.params["username"] == "creator"
             else:
@@ -140,7 +144,10 @@ def test_provider_primary(client, monkeypatch, caplog, provider, source):
         assert request.url.host == "api.apify.com"
         assert request.headers["authorization"] == "Bearer test-token"
         body = json.loads(request.content)
-        assert body["downloadWithoutWatermark"] and body["shouldDownloadVideos"]
+        if not body["shouldDownloadVideos"]:
+            assert body["resultsPerPage"] == 15 and body["profiles"] == ["creator"]
+            return httpx.Response(200, json=[])
+        assert body["downloadWithoutWatermark"] and body["resultsPerPage"] == 3
         if source.startswith("@"):
             assert body["profiles"] == ["creator"]
         else:
@@ -213,3 +220,91 @@ def test_all_blocked(client, monkeypatch):
     assert ".mp4" in response.json()["detail"] and "Photos" in response.json()["detail"]
     assert cache.get("creator") is None
     analyzer.genai.Client.assert_not_called()
+
+@pytest.mark.parametrize("provider", ["ensembledata", "apify"])
+def test_profile_scan_clusters_and_round_trips(client, monkeypatch, provider):
+    monkeypatch.setenv(provider.upper() + "_API_TOKEN", "test-token")
+    avatar = CDN + "/avatar.jpg"
+    downloads = []
+    scans = []
+
+    def respond(request):
+        if request.url.host == "v16m.tiktokcdn-us.com":
+            downloads.append(request.url.path)
+            return httpx.Response(200, content=b"video")
+        if provider == "ensembledata":
+            scans.append(request.url.path)
+            return httpx.Response(200, json={"data": [{
+                "author": {"avatar_medium": {"url_list": [avatar]}},
+                "statistics": {"play_count": n}, "desc": f"series {n % 5}",
+                "video": {"duration": 9000, "play_addr": {"url_list": [f"{CDN}/{n}"]},
+                          "cover": {"url_list": [f"{CDN}/{n}.jpg"]}},
+            } for n in range(20)]})
+        body = json.loads(request.content)
+        if body["shouldDownloadVideos"]:
+            assert body["resultsPerPage"] == 3
+            return httpx.Response(200, json=[{"duration": 9, "downloadUrl": f"{CDN}/{n}"} for n in range(3)])
+        scans.append(body)
+        assert body["resultsPerPage"] == 15
+        return httpx.Response(200, json=[{
+            "authorMeta": {"avatar": avatar}, "text": f"series {n % 5}", "playCount": n,
+            "videoMeta": {"coverUrl": f"{CDN}/{n}.jpg"},
+        } for n in range(15)])
+
+    mock_scraper(monkeypatch, respond)
+    generate = analyzer.genai.Client.return_value.__enter__.return_value.models.generate_content
+    style = json.loads(generate.return_value.text)
+    style.update(formats=[
+        {"title": f"Series {i}", "vibe_tag": "Cozy mornings", "video_indices": [i + 5, i],
+         "target_cut_cadence_sec": 1.8} for i in range(5)
+    ], signature_intro={"type": "rapid_montage", "title_text": "Morning", "clip_count": 10,
+                        "clip_duration_ms": 500})
+    generate.return_value.text = json.dumps(style)
+    body = {"tiktok_input": "@creator"}
+    result = client.post(ENDPOINT, json=body).json()
+    assert len(scans) == 1 and downloads == ["/0", "/1", "/2"]
+    evidence = json.loads(generate.call_args.kwargs["contents"][0])
+    assert evidence["videos_analyzed"] == 3 and len(evidence["recent_videos"]) == 15
+    assert evidence["recent_videos"][-1] == {"index": 14, "caption": "series 4", "views": 14}
+    dna = result["dna"]
+    assert dna["avatar_url"] == avatar
+    assert len(dna["formats"]) == 4 and dna["selected_format_id"] == dna["formats"][0]["id"]
+    assert dna["formats"][0]["thumbnail_url"] == CDN + "/5.jpg"
+    assert dna["formats"][0]["target_cut_cadence_sec"] == 1.8
+    assert dna["signature_intro"]["enabled"] and dna["signature_intro"]["clip_count"] == 10
+    assert client.post(ENDPOINT, json=body).json() == {**result, "cache_hit": True}
+    generate.assert_called_once()
+
+
+def test_yt_profile_metadata_only(tmp_path, monkeypatch):
+    (tmp_path / "001.info.json").write_text(json.dumps({
+        "uploader": "creator", "uploader_avatar": CDN + "/pfp",
+    }))
+
+    def listing(args, **kwargs):
+        assert "--skip-download" in args and "--flat-playlist" in args
+        assert args[args.index("--playlist-end") + 1] == "15"
+        assert args[-1] == "https://www.tiktok.com/@creator"
+        return subprocess.CompletedProcess(args, 0, b'{"title":"Study vlog","view_count":99}')
+
+    monkeypatch.setattr(subprocess, "run", listing)
+    profile = ingest._yt_profile(tmp_path, ingest.tiktok_source("https://vm.tiktok.com/abc/"))
+    assert profile.avatar_url == CDN + "/pfp" and profile.name == "@creator"
+    assert profile.videos == [{"caption": "Study vlog", "views": 99, "thumbnail_url": None}]
+
+
+def test_signature_schema_and_selection():
+    from api.director.models import CreatorDNA, SignatureIntro
+    from pydantic import ValidationError
+
+    assert not SignatureIntro().enabled
+    assert SignatureIntro(type="cold_open").enabled
+    assert not SignatureIntro(type="rapid_montage", enabled=False).enabled
+    for bad in ({"type": "unknown"}, {"clip_count": 11}, {"clip_duration_ms": 0}):
+        with pytest.raises(ValidationError):
+            SignatureIntro(**bad)
+    formats = [{"id": key, "title": key, "vibe_tag": "Slow cuts"} for key in ("a", "b")]
+    assert CreatorDNA(formats=formats, selected_format_id="b").selected_format_id == "b"
+    assert CreatorDNA(formats=formats, selected_format_id="stale").selected_format_id == "a"
+    assert not analyzer._formats([analyzer.FormatCluster(title="Only once", vibe_tag="Soft light",
+                                                         video_indices=[0, 0, 15])], [{}])

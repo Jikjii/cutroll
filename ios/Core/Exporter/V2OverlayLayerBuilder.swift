@@ -145,6 +145,43 @@ enum V2OverlayLayerBuilder {
         return root
     }
 
+    /// Keep the full title laid out while revealing grapheme clusters. The
+    /// center and line breaks stay fixed as each new character appears.
+    static func typedTitle(_ title: String, durationMs: Int) -> [Item] {
+        let copy = String(title.prefix(48))
+        guard !copy.isEmpty, durationMs > 0 else { return [] }
+        let frame = CGRect(x: 60, y: 830, width: 960, height: 260)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let text = NSMutableAttributedString(string: copy, attributes: [
+            .paragraphStyle: paragraph, .foregroundColor: UIColor.clear
+        ])
+        let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+        var box = CGRect(x: 16, y: 0, width: frame.width - 32, height: 0)
+        for size in stride(from: 86, through: 28, by: -2) {
+            let font = UIFont.systemFont(ofSize: CGFloat(size), weight: .bold)
+            text.addAttribute(.font, value: font, range: NSRange(location: 0, length: text.length))
+            box.size.height = ceil(text.boundingRect(with: CGSize(width: box.width, height: .greatestFiniteMagnitude),
+                                                      options: options, context: nil).height)
+            if box.height <= frame.height - 24 { break }
+        }
+        box.origin.y = (frame.height - box.height) / 2
+        let interval = min(95, durationMs * 2 / (3 * copy.count))
+        let renderer = V2Artwork.renderer(frame.size)
+        return copy.indices.enumerated().compactMap { index, position in
+            let range = NSRange(position..<copy.index(after: position), in: copy)
+            text.addAttribute(.foregroundColor, value: UIColor.white, range: range)
+            let image = renderer.image { ctx in
+                ctx.cgContext.setShadow(offset: CGSize(width: 0, height: 3), blur: 12, color: UIColor.black.cgColor)
+                text.draw(with: box, options: options, context: nil)
+            }
+            guard let bitmap = image.cgImage else { return nil }
+            let end = index == copy.count - 1 ? durationMs : (index + 1) * interval
+            return Item(name: "intro_title", frame: frame, image: bitmap,
+                        start: index * interval, end: end, pop: false)
+        }
+    }
+
     static func overlay(_ overlay: BeatOverlay, beatStart: Int, image: UIImage?, art: V2Artwork) -> Item? {
         guard overlay.type != .none, overlay.durationMs > 0 else { return nil }
         let media = overlay.type == .memePopup || overlay.type == .sticker

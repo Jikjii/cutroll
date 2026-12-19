@@ -61,12 +61,13 @@ async def analyze(request: Request, tiktok_input: str | None = Form(None),
         raise HTTPException(503, "Video analysis is temporarily unavailable. The server needs ffmpeg and ffprobe.")
     with TemporaryDirectory(prefix="cutroll-dna-") as tmp:
         if source:
-            clips, provider = await ingest.fetch(source, Path(tmp))
+            clips, provider, profile = await ingest.fetch(source, Path(tmp))
         else:
             clips = await run_in_threadpool(_uploads, files, Path(tmp))
             provider = "upload"
+            profile = ingest.Profile()
     logger.info("DNA ingest path=%s", provider)
-    result = await run_in_threadpool(analyze_clips, clips, source.name if source else None)
+    result = await run_in_threadpool(analyze_clips, clips, (source.name if source else None) or profile.name, profile)
     if source:
         await run_in_threadpool(cache.put, source.cache_key, result)
     return result

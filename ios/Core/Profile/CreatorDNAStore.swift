@@ -235,15 +235,9 @@ extension CreatorDNA {
 
     /// The same DNA under another profile id (version and traits unchanged).
     func reassigned(to profileId: String, displayName: String? = nil) -> CreatorDNA {
-        CreatorDNA(
-            profileId: profileId, displayName: displayName ?? self.displayName, avgShotMs: avgShotMs,
-            cutEnergy: cutEnergy, humorStyle: humorStyle, memeDensity: memeDensity,
-            overlayFrequency: overlayFrequency, captionStyle: captionStyle, visualVibe: visualVibe,
-            pacingNotes: pacingNotes, preferredSources: preferredSources, avoidTags: avoidTags,
-            version: version, id: id, name: name, maxPauseMs: maxPauseMs,
-            targetCutCadenceSec: targetCutCadenceSec, hookCutCadenceSec: hookCutCadenceSec,
-            zoomScale: zoomScale, zoomFrequency: zoomFrequency, brollConfidenceThreshold: brollConfidenceThreshold,
-            allowAIVideo: allowAIVideo, allowTextCards: allowTextCards, seamlessLoop: seamlessLoop
-        )
+        var copy = self
+        copy.profileId = profileId
+        copy.displayName = displayName ?? self.displayName
+        return copy
     }
 }

@@ -298,6 +298,35 @@ final class V2CompositorAndCarouselTests: XCTestCase {
         }
     }
 
+    func testRapidMontageExtendsExportBeforeFirstBeat() async throws {
+        let voice = SyntheticAudioFixture.temporaryURL("intro-voice")
+        defer { try? FileManager.default.removeItem(at: voice) }
+        let samples = SyntheticAudioFixture.render(durationMs: 800, bursts: [
+            .init(startMs: 0, endMs: 800, amplitude: 0.4)
+        ], noise: [])
+        try SyntheticAudioFixture.writeWAV(samples, to: voice)
+        let head = try await BlankVideoSource.blackClip(size: CGSize(width: 180, height: 320))
+        let beat = EDLBeat(id: 1, clauseId: 1, startMs: 0, endMs: 800, source: .talkingHead,
+                           layout: .fullscreen, motion: .none, sfx: .none, visualPrompt: "First", confidence: 1)
+        let plan = DirectResponse(outputFormat: .video, clauses: [clause(1, 0, 800)], beats: [beat],
+                                  loopCrossfadeMs: 40, fulfillmentSummary: try fixture().fulfillmentSummary)
+        let json = """
+        {"formats":[{"id":"diary","title":"Diary","vibe_tag":"Soft light"}],
+         "signature_intro":{"type":"rapid_montage","title_text":" ","clip_count":6,"clip_duration_ms":450}}
+        """
+        let dna = try JSONDecoder().decode(CreatorDNA.self, from: Data(json.utf8))
+        let url = try await V2ExportPipeline().exportVideo(plan: plan, voiceoverURL: voice, talkingHeadURL: head.url,
+                                                           creatorDNA: dna)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration)
+        XCTAssertEqual(duration.seconds, 3.5, accuracy: 0.05)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(video.count, 1)
+        XCTAssertEqual(audio.count, 1)
+    }
+
     func testMixedAudioAndMissingMediaExportPlayablePortraitMP4() async throws {
         let voice = SyntheticAudioFixture.temporaryURL("v2-voice")
         defer { try? FileManager.default.removeItem(at: voice) }

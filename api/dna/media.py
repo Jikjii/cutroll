@@ -44,10 +44,12 @@ def _strip(source: list[str], cuts: list[int], duration: int) -> bytes:
                     for cut in selected for offset in (-120, 120)})
     if not times:
         times = [int(duration * fraction) for fraction in (0, .3, .6, .9)]
+    # Include the opening sequence even when most cuts occur later in the video.
+    times = sorted(set(times) | {ms for ms in (0, 400, 900, 1600) if ms < duration})
     expr = "+".join(f"eq(selected_n,{i})*gte(t,{ms / 1000})" for i, ms in enumerate(times))
     filters = (
         f"setpts=PTS-STARTPTS,select='{expr}',scale=160:240:force_original_aspect_ratio=decrease,"
-        "pad=160:240:(ow-iw)/2:(oh-ih)/2,setsar=1,tile=4x2"
+        "pad=160:240:(ow-iw)/2:(oh-ih)/2,setsar=1,tile=4x3"
     )
     result = subprocess.run(
         [*source, "-an", "-vf", filters, "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "-"],

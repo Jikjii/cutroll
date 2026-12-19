@@ -68,6 +68,45 @@ enum V2TimelineMath {
         var duration: Int { end - start }
     }
 
+    struct IntroShot {
+        let window: Window
+        let rollIndex: Int? // nil samples the kept talking-head footage
+        let availableMs: Int
+    }
+
+    static func montage(_ intro: SignatureIntro, head: [Range<Int>], roll: [Range<Int>]) -> [IntroShot] {
+        guard intro.enabled, intro.type == .rapidMontage, !head.isEmpty || !roll.isEmpty else { return [] }
+        let count = min(10, max(6, intro.clipCount))
+        let duration = min(650, max(450, intro.clipDurationMs))
+        let rollCount = head.isEmpty ? count : min(count / 2, roll.count)
+        let headCount = count - rollCount
+        var usedRoll = 0
+        return (0..<count).map { index in
+            // Spread the matched inserts evenly, even with only one or two matches.
+            let useRoll = (index + 1) * rollCount / count > usedRoll
+            let ordinal = useRoll ? usedRoll : index - usedRoll
+            let slots = useRoll ? rollCount : headCount
+            let ranges = useRoll ? roll : head
+            let position = (2 * ordinal + 1) * ranges.count
+            let divisor = 2 * slots
+            let sourceIndex = position / divisor
+            let range = ranges[sourceIndex]
+            let offset = range.lowerBound + max(0, range.count - duration) * (position % divisor) / divisor
+            if useRoll { usedRoll += 1 }
+            let window = Window(start: index * duration, end: (index + 1) * duration,
+                                sourceStart: offset, beat: nil, text: "")
+            return IntroShot(window: window, rollIndex: useRoll ? sourceIndex : nil,
+                             availableMs: range.upperBound - offset)
+        }
+    }
+
+    static func delayed(_ segments: [TimelineSegment], by introMs: Int) -> [TimelineSegment] {
+        segments.map {
+            TimelineSegment(clauseId: $0.clauseId, text: $0.text, sourceStartMs: $0.sourceStartMs,
+                            sourceEndMs: $0.sourceEndMs, compStartMs: $0.compStartMs + introMs)
+        }
+    }
+
     static func segments(_ clauses: [EDLClause], durationMs: Int) -> [TimelineSegment] {
         ExportTimeline.makeSegments(clauses: clauses.filter { !$0.isRetake }, sourceDurationMs: durationMs)
     }

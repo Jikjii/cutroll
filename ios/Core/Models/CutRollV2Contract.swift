@@ -103,12 +103,95 @@ public enum ZeitgeistKind: String, Codable, Sendable, Equatable, CaseIterable {
 
 // MARK: - Creator profiles and feedback
 
+public struct CreatorFormat: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let title: String
+    public let vibeTag: String
+    public let thumbnailUrl: String?
+    public let hookCutCadenceSec: Double?
+    public let targetCutCadenceSec: Double?
+    public let memeDensity: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title
+        case vibeTag = "vibe_tag"
+        case thumbnailUrl = "thumbnail_url"
+        case hookCutCadenceSec = "hook_cut_cadence_sec"
+        case targetCutCadenceSec = "target_cut_cadence_sec"
+        case memeDensity = "meme_density"
+    }
+}
+
+public struct SignatureIntro: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable {
+        case rapidMontage = "rapid_montage"
+        case coldOpen = "cold_open"
+        case none
+    }
+
+    public var enabled: Bool
+    public let type: Kind
+    public let label: String
+    public let titleText: String
+    public let clipCount: Int
+    public let clipDurationMs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, type, label
+        case titleText = "title_text"
+        case clipCount = "clip_count"
+        case clipDurationMs = "clip_duration_ms"
+    }
+
+    public init(type: Kind = .none, enabled: Bool = true, label: String = "", titleText: String = "",
+                clipCount: Int = 8, clipDurationMs: Int = 550) {
+        self.type = type
+        self.enabled = type != .none && enabled
+        self.label = label
+        self.titleText = titleText
+        self.clipCount = clipCount
+        self.clipDurationMs = clipDurationMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(type: values.decode(Kind.self, forKey: .type),
+                      enabled: values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true,
+                      label: values.decodeIfPresent(String.self, forKey: .label) ?? "",
+                      titleText: values.decodeIfPresent(String.self, forKey: .titleText) ?? "",
+                      clipCount: values.decodeIfPresent(Int.self, forKey: .clipCount) ?? 8,
+                      clipDurationMs: values.decodeIfPresent(Int.self, forKey: .clipDurationMs) ?? 550)
+    }
+}
+
 public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
+    public let avatarUrl: String?
+    public let formats: [CreatorFormat]
+    public private(set) var selectedFormatId: String?
+    public private(set) var signatureIntro: SignatureIntro
+
+    public var selectedFormat: CreatorFormat? {
+        formats.first { $0.id == selectedFormatId } ?? formats.first
+    }
+
+    /// Always derive a choice from the measured DNA, so switching cards never
+    /// carries over pacing from the previous selection.
+    func configured(formatId: String?, introEnabled: Bool) -> CreatorDNA {
+        var choice = self
+        let format = formats.first { $0.id == formatId } ?? selectedFormat
+        choice.selectedFormatId = format?.id
+        choice.hookCutCadenceSec = format?.hookCutCadenceSec ?? hookCutCadenceSec
+        choice.targetCutCadenceSec = format?.targetCutCadenceSec ?? targetCutCadenceSec
+        choice.memeDensity = format?.memeDensity ?? memeDensity
+        choice.signatureIntro.enabled = introEnabled && signatureIntro.type != .none
+        return choice
+    }
+
     public let id: String
     public let name: String
     public let maxPauseMs: Int
-    public let targetCutCadenceSec: Double
-    public let hookCutCadenceSec: Double
+    public private(set) var targetCutCadenceSec: Double
+    public private(set) var hookCutCadenceSec: Double
     public let zoomScale: Double
     public let zoomFrequency: Double
     public let brollConfidenceThreshold: Double
@@ -117,12 +200,12 @@ public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
     public let seamlessLoop: Bool
 
 
-    public let profileId: String
-    public let displayName: String
+    public internal(set) var profileId: String
+    public internal(set) var displayName: String
     public let avgShotMs: Int
     public let cutEnergy: CutEnergy
     public let humorStyle: HumorStyle
-    public let memeDensity: Double
+    public private(set) var memeDensity: Double
     public let overlayFrequency: Double
     public let captionStyle: CaptionStyle
     public let visualVibe: String
@@ -154,8 +237,14 @@ public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
         brollConfidenceThreshold: Double = 0.75,
         allowAIVideo: Bool = false,
         allowTextCards: Bool = false,
-        seamlessLoop: Bool = true
+        seamlessLoop: Bool = true,
+        avatarUrl: String? = nil, formats: [CreatorFormat] = [],
+        selectedFormatId: String? = nil, signatureIntro: SignatureIntro = SignatureIntro()
     ) {
+        self.avatarUrl = avatarUrl
+        self.formats = formats
+        self.selectedFormatId = formats.first { $0.id == selectedFormatId }?.id ?? formats.first?.id
+        self.signatureIntro = signatureIntro
         self.profileId = profileId
         self.displayName = displayName
         self.avgShotMs = avgShotMs
@@ -183,7 +272,10 @@ public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name
+        case id, name, formats
+        case avatarUrl = "avatar_url"
+        case selectedFormatId = "selected_format_id"
+        case signatureIntro = "signature_intro"
         case maxPauseMs = "max_pause_ms"
         case targetCutCadenceSec = "target_cut_cadence_sec"
         case hookCutCadenceSec = "hook_cut_cadence_sec"
@@ -210,6 +302,12 @@ public struct CreatorDNA: Codable, Sendable, Equatable, Identifiable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        avatarUrl = try values.decodeIfPresent(String.self, forKey: .avatarUrl)
+        let cards = try values.decodeIfPresent([CreatorFormat].self, forKey: .formats) ?? []
+        formats = Array(cards.prefix(4))
+        let selected = try values.decodeIfPresent(String.self, forKey: .selectedFormatId)
+        selectedFormatId = formats.first { $0.id == selected }?.id ?? formats.first?.id
+        signatureIntro = try values.decodeIfPresent(SignatureIntro.self, forKey: .signatureIntro) ?? SignatureIntro()
         let presetID = try values.decodeIfPresent(String.self, forKey: .id)
         let title = try values.decodeIfPresent(String.self, forKey: .name)
         let profileId = try values.decodeIfPresent(String.self, forKey: .profileId) ?? presetID ?? "default"

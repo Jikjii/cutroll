@@ -1,7 +1,7 @@
 """Shared Track A models. Profile identity is separate from the selected preset."""
 
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -43,7 +43,40 @@ class BeatSource(str, Enum):
 Fraction = Annotated[float, Field(ge=0, le=1)]
 
 
+class CreatorFormat(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=48)
+    vibe_tag: str = Field(min_length=1, max_length=40)
+    thumbnail_url: str | None = None
+    hook_cut_cadence_sec: float | None = Field(default=None, ge=0.5, le=30)
+    target_cut_cadence_sec: float | None = Field(default=None, ge=0.5, le=30)
+    meme_density: Fraction | None = None
+
+
+class SignatureIntro(BaseModel):
+    enabled: bool = True
+    type: Literal["rapid_montage", "cold_open", "none"] = "none"
+    label: str = Field(default="", max_length=90)
+    title_text: str = Field(default="", max_length=48)
+    clip_count: int = Field(default=8, ge=6, le=10)
+    clip_duration_ms: int = Field(default=550, ge=450, le=700)
+
+    @model_validator(mode="after")
+    def defaults(self):
+        if self.type == "none":
+            self.enabled = False
+        elif not self.label:
+            self.label = ("Cold-open teaser" if self.type == "cold_open"
+                          else f"{self.clip_count}-clip rapid montage + typed title")
+        return self
+
+
 class CreatorDNA(BaseModel):
+    avatar_url: str | None = None
+    formats: list[CreatorFormat] = Field(default_factory=list, max_length=4)
+    selected_format_id: str | None = None
+    signature_intro: SignatureIntro = Field(default_factory=SignatureIntro)
+
     id: str = "default"
     name: str = "Talking Head"
     max_pause_ms: int = Field(default=150, ge=0)
@@ -70,6 +103,15 @@ class CreatorDNA(BaseModel):
     preferred_sources: list[BeatSource] = Field(default_factory=list)
     avoid_tags: list[str] = Field(default_factory=list)
     version: int = 1
+
+    @model_validator(mode="after")
+    def select_format(self):
+        ids = [item.id for item in self.formats]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Format IDs must be unique")
+        if self.selected_format_id not in ids:
+            self.selected_format_id = ids[0] if ids else None
+        return self
 
     @model_validator(mode="before")
     @classmethod
